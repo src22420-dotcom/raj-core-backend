@@ -16,10 +16,11 @@ import traceback
 from flask import Flask, Response, g, jsonify, request
 from pymongo import ASCENDING, DESCENDING
 from waitress import serve
-from bp_rwa_sky import bp_rwa_sky
-app.register_blueprint(bp_rwa_sky)
+
+import raj_db as _raj_db_mod
 from bp_admin_ops import bp_admin_ops
 from bp_coaching_cms import bp_coaching_cms
+from bp_rwa_sky import bp_rwa_sky
 from bp_termux_kit import bp_termux_kit
 from bp_ui_apps import bp_ui_apps
 from bp_users_cbt import bp_users_cbt
@@ -43,16 +44,34 @@ from raj_core_engine import (
 from raj_db import clean_doc, new_id, now_ist_str, raj_db
 from raj_proxy_engine import raj_proxy_engine
 
+# Share raj_db's active connections seamlessly with bp_rwa_sky (zero extra RAM / env mismatch)
+if not hasattr(_raj_db_mod, "get_core_db"):
+    def _sky_get_core_db():
+        raj_db.ensure_connected()
+        return getattr(raj_db, "users_db", None)
+
+    def _sky_get_all_course_dbs():
+        raj_db.ensure_connected()
+        shards = getattr(raj_db, "course_shards", None) or []
+        dbs = [sh["db"] for sh in shards if isinstance(sh, dict) and sh.get("db") is not None]
+        if not dbs and getattr(raj_db, "users_db", None) is not None:
+            return [raj_db.users_db]
+        return dbs
+
+    _raj_db_mod.get_core_db = _sky_get_core_db
+    _raj_db_mod.get_all_course_dbs = _sky_get_all_course_dbs
+
 app = Flask(__name__)
 app.config["JSON_SORT_KEYS"] = False
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 16 MB request cap for RAM safety
 
-# Register all 5 modular Blueprints
+# Register all 6 modular Blueprints
 app.register_blueprint(bp_admin_ops)
 app.register_blueprint(bp_coaching_cms)
 app.register_blueprint(bp_users_cbt)
 app.register_blueprint(bp_ui_apps)
 app.register_blueprint(bp_termux_kit)
+app.register_blueprint(bp_rwa_sky)
 
 
 # =========================================================================
@@ -60,7 +79,7 @@ app.register_blueprint(bp_termux_kit)
 # =========================================================================
 def _cors_origin_for_request():
     origin = (request.headers.get("Origin") or "").strip()
-    if not ALLOWED_ORIGINS:
+    if not ALLOWED_ORIGINS or "*" in ALLOWED_ORIGINS:
         return origin or "*"
     if origin and origin.rstrip("/").lower() in ALLOWED_ORIGINS:
         return origin
@@ -79,6 +98,7 @@ def gateway_before_request():
         resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
         resp.headers["Access-Control-Allow-Headers"] = (
             "Content-Type, Authorization, X-Raj-Admin-Key, X-Raj-Worker-Token, "
+            "X-User-Token, X-Admin-Key, X-Master-Key, X-Raj-Session, X-Admin-Token, "
             "X-Idempotency-Key, X-Trace-Id, If-None-Match"
         )
         resp.headers["Access-Control-Max-Age"] = "86400"
@@ -92,7 +112,7 @@ def gateway_before_request():
 
     ip = get_client_ip()
     is_admin = path.startswith("/api/v1/admin") or path.startswith("/api/v2/admin") or path.startswith("/api/v1/system")
-    is_health = path.startswith("/api/health")
+    is_health = path.startswith("/api/health") or path == "/api/v1/sky/health"
 
     # 1. IP Blocklist & Rate Limiter
     ip_ok, ip_err = traffic_guard.check_ip_access(ip, is_admin_route=is_admin)
@@ -543,7 +563,7 @@ def public_get_cbt_exam_questions(coaching_slug, exam_id):
 
 
 @app.route("/api/v1/public/<coaching_slug>/watch-progress", methods=["POST"])
-def public_record_watch_progress():
+def public_record_watch_progress(coaching_slug):
     """Point 64: Learning & Watch Analytics ingestion."""
     raj_db.ensure_connected()
     data = request.get_json(silent=True) or {}
