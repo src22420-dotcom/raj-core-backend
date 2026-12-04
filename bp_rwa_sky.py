@@ -1,6 +1,8 @@
 # =========================================================================
-# RAJ PROJECT — FINAL UNIFIED RWA SKY BACKEND | bp_rwa_sky.py (CRASH-PROOF)
-# Zero Old-Code Modification — Standalone Blueprint Engine
+# RAJ PROJECT — FINAL UNIFIED RWA SKY BACKEND | FILE 1/2: bp_rwa_sky.py
+# Live RWA Server (Direct + Cloudflare Worker Fallback) + Multi-MongoDB
+# Course Vault Auto-Fetch + rwa_content_vault_db Test Backup Auto-Fallback
+# + Exact Index(14)/Admin.html Purchase, UTR, Dual UPI, QR, Codes & Ban
 # =========================================================================
 
 import os
@@ -9,6 +11,7 @@ import string
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
 import requests
 from flask import Blueprint, jsonify, request
@@ -24,9 +27,12 @@ bp_rwa_sky = Blueprint("bp_rwa_sky", __name__)
 IST = timezone(timedelta(hours=5, minutes=30))
 _DB_CACHE = {"core": None, "courses": None, "extra_clients": {}}
 
+RWA_UPSTREAM_BASE = os.environ.get("RWA_UPSTREAM_API_URL", "https://rozgarapinew.teachx.in").strip().rstrip("/")
+RWA_DEDICATED_WORKER = os.environ.get("WORKER_PROXY_HEALTH_URL", "https://test.src22420.workers.dev/").strip()
+
 
 # =========================================================================
-# CORE HELPERS (TIME, MULTI-MONGODB AUTO-CONNECTOR & ADMIN GUARD)
+# CORE HELPERS (TIME, MULTI-MONGODB AUTO-CONNECTOR, ID MATCH & ADMIN GUARD)
 # =========================================================================
 def _now_ist():
     return datetime.now(IST)
@@ -50,6 +56,15 @@ def _clean(doc):
     d = dict(doc)
     d.pop("_id", None)
     return d
+
+
+def _id_variants(val):
+    """Matches both string '571' and integer 571 in MongoDB Vault collections."""
+    s = str(val or "").strip()
+    out = [s] if s else []
+    if s.isdigit():
+        out.append(int(s))
+    return out
 
 
 def _mongo_kwargs(timeout_ms=10000):
@@ -89,9 +104,17 @@ def _get_dbs():
 
 def _collect_env_extra_uris():
     uris = []
+    prefixes = (
+        "CONTENT_MONGO_URI",
+        "VAULT_MONGO_URI",
+        "COURSE_MONGO_URI",
+        "EXTRA_VAULT_MONGO_URIS",
+        "MONGO_URI_",
+        "MONGODB_URI",
+    )
     for k, v in os.environ.items():
         ku = k.upper()
-        if any(ku.startswith(p) for p in ("CONTENT_MONGO_URI", "VAULT_MONGO_URI", "COURSE_MONGO_URI", "EXTRA_VAULT_MONGO_URIS")):
+        if any(ku.startswith(p) for p in prefixes):
             for part in str(v or "").replace("\n", ",").split(","):
                 u = part.strip().strip('"').strip("'")
                 if u.startswith("mongodb"):
@@ -100,7 +123,7 @@ def _collect_env_extra_uris():
 
 
 def _get_all_vault_dbs(core_db, base_course_dbs):
-    """Auto-connects base shards + env URIs + Admin Multi-MongoDB URLs across Course & Test Vault DB names."""
+    """Auto-connects base shards + env URIs + Admin Multi-MongoDB URLs across Course & Test Vault DBs."""
     dbs = list(base_course_dbs or [])
     if core_db is not None:
         dbs.append(core_db)
@@ -118,6 +141,7 @@ def _get_all_vault_dbs(core_db, base_course_dbs):
     candidate_db_names = (
         os.environ.get("CONTENT_DB_NAME", "rwa_content_vault_db"),
         os.environ.get("DB_NAME", "rwa_sky_pro_db"),
+        os.environ.get("COURSE_DB_NAME", "raj_course_vault_db"),
         "raj_course_vault_db",
         "course_vault_db",
         "rwa_course_vault_db",
@@ -377,10 +401,11 @@ def _create_auto_notification(core_db, slug, title, message, action_type, action
 
 
 def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id="", extra_params=None):
+    """Fetches from RWA/Coaching Live API with automatic Cloudflare Worker fallback."""
     api_cfg = (coaching or {}).get("api_config") or {}
     eps = (coaching or {}).get("endpoints") or {}
     ep = eps.get(ep_key) or {}
-    base_url = str(api_cfg.get("api_base_url") or os.environ.get("RWA_UPSTREAM_API_URL") or "https://rozgarapinew.teachx.in").strip().rstrip("/")
+    base_url = str(api_cfg.get("api_base_url") or RWA_UPSTREAM_BASE).strip().rstrip("/")
 
     paths = []
     if ep.get("path"):
@@ -389,12 +414,13 @@ def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id
         if fp not in paths:
             paths.append(fp)
 
-    ctx = {"token": user_token, "uid": user_id or "4756316", **(extra_params or {})}
+    uid_str = str(user_id or "4756316").strip()
+    ctx = {"token": user_token, "uid": uid_str, **(extra_params or {})}
     headers = {
         "Client-Service": "Appx",
         "Auth-Key": "appxapi",
         "source": "website",
-        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36",
     }
     for h in (api_cfg.get("default_headers") or []):
         if isinstance(h, dict) and h.get("enabled", True) and h.get("key"):
@@ -406,19 +432,46 @@ def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id
         ak = str(api_cfg.get("auth_header_key") or "Authorization").strip()
         ap = str(api_cfg.get("auth_header_prefix") or "")
         headers[ak] = f"{ap}{user_token}" if (ap and not user_token.lower().startswith(ap.strip().lower())) else user_token
-    if user_id:
-        headers[str(api_cfg.get("uid_header_key") or "User-ID").strip()] = str(user_id)
+    headers[str(api_cfg.get("uid_header_key") or "User-ID").strip()] = uid_str
+
+    base_url_enc = quote(base_url + "/", safe="")
+    cookie_str = f"base_url={base_url_enc}; Authorization={user_token}; User-ID={uid_str}"
 
     for raw_p in paths:
         p = raw_p
         for k, v in ctx.items():
             p = p.replace("{" + str(k) + "}", str(v or ""))
         url = p if p.startswith("http") else f"{base_url}/{p.lstrip('/')}"
+
+        # 1. Direct upstream fetch
         try:
             r = requests.get(url, headers=headers, timeout=10)
             if r.ok:
                 j = r.json()
-                if j:
+                if isinstance(j, dict) and (j.get("data") or j.get("test_titles")):
+                    return j
+                if isinstance(j, list) and len(j) > 0:
+                    return j
+        except Exception:
+            pass
+
+        # 2. Dedicated Cloudflare Worker Fallback (same as vault_scanner.py!)
+        try:
+            wbase = RWA_DEDICATED_WORKER
+            sep = "&" if "?" in wbase else "?"
+            wurl = (
+                f"{wbase}{sep}url={quote(url, safe='')}"
+                f"&cookie={quote(cookie_str, safe='')}"
+                f"&token={quote(user_token, safe='')}"
+                f"&uid={quote(uid_str, safe='')}"
+                f"&base_url={base_url_enc}"
+            )
+            r = requests.get(wurl, timeout=12)
+            if r.ok:
+                j = r.json()
+                if isinstance(j, dict) and (j.get("data") or j.get("test_titles")):
+                    return j
+                if isinstance(j, list) and len(j) > 0:
                     return j
         except Exception:
             continue
@@ -532,11 +585,22 @@ def _check_user_ban(core_db, slug, uid, phone=""):
 
 
 # =========================================================================
-# 0. LIVE HEALTH CHECK (VERIFY BLUEPRINT REGISTRATION)
+# 0. LIVE HEALTH CHECK (VERIFY BLUEPRINT + CONNECTED VAULTS)
 # =========================================================================
 @bp_rwa_sky.route("/api/v1/sky/health", methods=["GET"])
 def sky_health():
-    return jsonify({"ok": True, "engine": "bp_rwa_sky", "status": "live", "time": _now_str()})
+    try:
+        core_db, base_c = _get_dbs()
+        vdbs = _get_all_vault_dbs(core_db, base_c)
+        return jsonify({
+            "ok": True,
+            "engine": "bp_rwa_sky",
+            "status": "live",
+            "connected_vault_dbs": [d.name for d in vdbs],
+            "time": _now_str(),
+        })
+    except Exception as e:
+        return jsonify({"ok": True, "engine": "bp_rwa_sky", "status": "live", "db_warn": str(e), "time": _now_str()})
 
 
 # =========================================================================
@@ -672,9 +736,10 @@ def sky_session_register(slug):
 
 
 # =========================================================================
-# 2. PAID COURSES (MULTI-MONGODB COURSE VAULT + LIVE SERVER PAID MERGE)
+# 2. PAID COURSES (AUTO COURSE VAULT + USER'S LIVE RWA PAID COURSES MERGE)
 # =========================================================================
 def _read_vault_courses_from_db(vdb, slug):
+    """Auto-reads ALL published courses from ANY Course Vault MongoDB (no strict slug drop)."""
     found = []
     try:
         cols = set(vdb.list_collection_names())
@@ -684,7 +749,13 @@ def _read_vault_courses_from_db(vdb, slug):
     for col_name in ("courses", "vault_courses", "batches"):
         if col_name not in cols:
             continue
-        q = {"$or": [{"coaching_slug": slug}, {"coaching_slug": {"$exists": False}}]}
+        q = {} if slug in ("rwa", "all", "global") else {
+            "$or": [
+                {"coaching_slug": slug},
+                {"coaching_slug": {"$in": [None, "", "rwa", "global"]}},
+                {"coaching_slug": {"$exists": False}},
+            ]
+        }
         for c in vdb[col_name].find(q):
             if str(c.get("publish_status") or "").upper() == "DRAFT":
                 continue
@@ -692,10 +763,11 @@ def _read_vault_courses_from_db(vdb, slug):
             if not cid:
                 continue
             vid_count = 0
-            for lcol in ("lectures", "videos", "classes"):
+            cid_vals = _id_variants(cid)
+            for lcol in ("lectures", "vault_lectures", "videos", "classes"):
                 if lcol in cols:
                     try:
-                        vid_count = vdb[lcol].count_documents({"$or": [{"course_id": cid}, {"batch_id": cid}]})
+                        vid_count = vdb[lcol].count_documents({"$or": [{"course_id": {"$in": cid_vals}}, {"batch_id": {"$in": cid_vals}}]})
                         if vid_count > 0:
                             break
                     except Exception:
@@ -704,7 +776,7 @@ def _read_vault_courses_from_db(vdb, slug):
                 "course_id": cid,
                 "course_name": c.get("course_name") or c.get("title") or c.get("name") or f"Batch #{cid}",
                 "category": c.get("category") or c.get("exam_name") or "Course Vault",
-                "exam_logo": str(c.get("exam_logo") or c.get("course_thumbnail") or c.get("thumbnail") or c.get("image") or "").replace("\\/", "/"),
+                "exam_logo": str(c.get("drive_thumb_url") or c.get("exam_logo") or c.get("course_thumbnail") or c.get("thumbnail") or c.get("image") or "").replace("\\/", "/"),
                 "price_inr": float(c.get("price_inr") or c.get("price") or 0),
                 "is_paid": bool(c.get("is_paid", True)),
                 "total_videos": int(vid_count or c.get("total_videos") or 0),
@@ -748,6 +820,7 @@ def sky_paid_courses(slug):
                     "enrollment": enr,
                 }
 
+        # User's OWN Purchased Courses from Live RWA Server (with Worker Fallback!)
         coaching = core_db.coachings.find_one({"slug": slug}) or {}
         live_synced = 0
         if user_token:
@@ -774,23 +847,25 @@ def sky_paid_courses(slug):
                 if cid in vault_map:
                     vault_map[cid]["source"] = "vault_and_live"
                     vault_map[cid]["is_enrolled"] = True
+                    vault_map[cid]["user_owned_live"] = True
                     if not vault_map[cid]["exam_logo"] and logo:
                         vault_map[cid]["exam_logo"] = logo
                 else:
                     vault_map[cid] = {
                         "course_id": cid, "course_name": title,
-                        "category": it.get("exam_name") or it.get("category") or "Live Server Paid",
+                        "category": it.get("exam_name") or it.get("category") or "My RWA Paid Batch",
                         "exam_logo": logo, "price_inr": float(it.get("price") or 0), "mrp_inr": 0,
                         "validity_days": 365, "access_mode": "paid", "demo_count": 5,
                         "flash_sale_ends_ts": 0, "flash_sale_label": "",
-                        "is_enrolled": True, "enrollment": {"expires_at": "Server Active", "days_left": 365},
+                        "is_enrolled": True, "user_owned_live": True,
+                        "enrollment": {"expires_at": "RWA Account Active", "days_left": 365},
                         "total_videos": int(it.get("total_videos") or it.get("video_count") or 0),
                         "test_series_id": str(it.get("test_series_id") or ""),
                         "source": "live_server", "created_ts": _now_ts(),
                     }
 
         combos = [_clean(cb) for cb in core_db.sky_combos.find({"coaching_slug": slug, "active": {"$ne": False}}).sort("created_ts", DESCENDING)]
-        courses = sorted(vault_map.values(), key=lambda x: int(x.get("created_ts") or 0), reverse=True)
+        courses = sorted(vault_map.values(), key=lambda x: (1 if x.get("user_owned_live") else 0, int(x.get("created_ts") or 0)), reverse=True)
         return jsonify({"ok": True, "total": len(courses), "live_synced": live_synced, "courses": courses, "combos": combos})
     except Exception as e:
         return jsonify({"ok": False, "message": str(e)}), 500
@@ -798,9 +873,11 @@ def sky_paid_courses(slug):
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/vault-course/<course_id>/tree", methods=["GET"])
 def sky_vault_course_tree(slug, course_id):
+    """Auto-fetches Subjects -> Topics -> Lectures from ANY connected Course Vault MongoDB."""
     try:
         core_db, base_course_dbs = _get_dbs()
         vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
+        cid_vals = _id_variants(course_id)
         subjects, topics, lectures = [], [], []
         seen_sub, seen_top, seen_lec = set(), set(), set()
 
@@ -809,30 +886,39 @@ def sky_vault_course_tree(slug, course_id):
                 cols = set(vdb.list_collection_names())
             except Exception:
                 continue
+            q = {"$or": [{"course_id": {"$in": cid_vals}}, {"batch_id": {"$in": cid_vals}}]}
             for scol in ("subjects", "vault_subjects"):
                 if scol in cols:
-                    for s in vdb[scol].find({"$or": [{"course_id": course_id}, {"batch_id": course_id}]}):
+                    for s in vdb[scol].find(q):
                         sid = str(s.get("subject_id") or s.get("subjectid") or s.get("id") or "")
                         if sid and sid not in seen_sub:
                             seen_sub.add(sid)
-                            subjects.append({"subject_id": sid, "subject_name": s.get("subject_name") or s.get("name") or f"Subject {sid}", "subject_logo": s.get("subject_logo") or ""})
+                            subjects.append({
+                                "subject_id": sid,
+                                "subject_name": s.get("subject_name") or s.get("name") or f"Subject {sid}",
+                                "subject_logo": str(s.get("drive_logo_url") or s.get("subject_logo") or "").replace("\\/", "/"),
+                            })
             for tcol in ("topics", "vault_topics"):
                 if tcol in cols:
-                    for t in vdb[tcol].find({"$or": [{"course_id": course_id}, {"batch_id": course_id}]}):
+                    for t in vdb[tcol].find(q):
                         tid = str(t.get("topic_id") or t.get("topicid") or t.get("id") or "")
                         if tid and tid not in seen_top:
                             seen_top.add(tid)
-                            topics.append({"topic_id": tid, "subject_id": str(t.get("subject_id") or t.get("subjectid") or ""), "topic_name": t.get("topic_name") or t.get("name") or f"Topic {tid}"})
+                            topics.append({
+                                "topic_id": tid,
+                                "subject_id": str(t.get("subject_id") or t.get("subjectid") or ""),
+                                "topic_name": t.get("topic_name") or t.get("name") or f"Topic {tid}",
+                            })
             for lcol in ("lectures", "vault_lectures", "videos", "classes"):
                 if lcol in cols:
-                    for l in vdb[lcol].find({"$or": [{"course_id": course_id}, {"batch_id": course_id}]}).limit(2500):
+                    for l in vdb[lcol].find(q).limit(2500):
                         lid = str(l.get("lecture_id") or l.get("video_id") or l.get("id") or "")
                         if lid and lid not in seen_lec:
                             seen_lec.add(lid)
-                            yt = l.get("yt_video_id") or l.get("youtube_id") or ""
-                            src = l.get("source_video_url") or l.get("video_url") or l.get("file_link") or ""
-                            p1 = l.get("drive_pdf1_id") or l.get("source_pdf1_url") or l.get("pdf_link") or ""
-                            p2 = l.get("drive_pdf2_id") or l.get("source_pdf2_url") or l.get("pdf_link2") or ""
+                            yt = str(l.get("yt_video_id") or l.get("youtube_id") or "").strip()
+                            src = str(l.get("source_video_url") or l.get("video_url") or l.get("file_link") or "").strip()
+                            p1 = str(l.get("drive_pdf1_id") or l.get("source_pdf1_url") or l.get("pdf_link") or "").strip()
+                            p2 = str(l.get("drive_pdf2_id") or l.get("source_pdf2_url") or l.get("pdf_link2") or "").strip()
                             lectures.append({
                                 "lecture_id": lid,
                                 "subject_id": str(l.get("subject_id") or l.get("subjectid") or ""),
@@ -846,8 +932,8 @@ def sky_vault_course_tree(slug, course_id):
                                 "thumbnail": str(l.get("drive_thumb_url") or l.get("source_thumb") or l.get("thumbnail") or "").replace("\\/", "/"),
                                 "stream_type": "youtube" if yt else "hls",
                                 "stream_source": yt if yt else src,
-                                "pdf1_url": (f"https://drive.google.com/file/d/{p1}/preview" if (p1 and not str(p1).startswith("http")) else p1),
-                                "pdf2_url": (f"https://drive.google.com/file/d/{p2}/preview" if (p2 and not str(p2).startswith("http")) else p2),
+                                "pdf1_url": (f"https://drive.google.com/file/d/{p1}/preview" if (p1 and not p1.startswith("http")) else p1),
+                                "pdf2_url": (f"https://drive.google.com/file/d/{p2}/preview" if (p2 and not p2.startswith("http")) else p2),
                             })
 
         lectures.sort(key=lambda x: (x["seq_index"], x["lecture_id"]))
@@ -857,7 +943,7 @@ def sky_vault_course_tree(slug, course_id):
 
 
 # =========================================================================
-# 3. PAID TEST SERIES (LIVE SERVER + EXACT rwa_content_vault_db BACKUP!)
+# 3. PAID & FREE TEST SERIES (LIVE RWA SERVER + MONGODB BACKUP AUTO-MERGE!)
 # =========================================================================
 @bp_rwa_sky.route("/api/v1/sky/<slug>/paid-tests", methods=["GET"])
 def sky_paid_tests(slug):
@@ -866,6 +952,7 @@ def sky_paid_tests(slug):
         vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
         user_token = (request.headers.get("X-User-Token") or request.args.get("token") or "").strip()
         uid = (request.args.get("user_id") or "").strip()
+        mode_q = (request.args.get("mode") or "all").strip().lower()
         coaching = core_db.coachings.find_one({"slug": slug}) or {}
 
         rules_map = {str(r["item_id"]): _clean(r) for r in core_db.sky_access_rules.find({"coaching_slug": slug, "item_type": "test_series"})}
@@ -874,82 +961,89 @@ def sky_paid_tests(slug):
         series_map = {}
         live_ok = False
 
-        if user_token:
-            raw = _fetch_rwa_upstream(
-                coaching, "my_test_series",
-                ["/get/test_series?start=0&search=&client_api_url=&exam_id=", "/get/test_series?start=10&search=&client_api_url=&exam_id="],
-                user_token, uid,
-            )
-            if raw:
-                live_ok = True
-                items = raw.get("data") if isinstance(raw, dict) else raw
-                if isinstance(items, dict):
-                    items = items.get("test_series") or items.get("list") or items.get("items") or []
-                for it in (items or []):
-                    if not isinstance(it, dict):
-                        continue
-                    sid = str(it.get("id") or it.get("series_id") or it.get("test_series_id") or "").strip()
-                    if not sid:
-                        continue
-                    doc = {
-                        "series_id": sid, "coaching_slug": slug,
-                        "title": it.get("title") or it.get("name") or f"Test Series #{sid}",
-                        "category": it.get("category") or it.get("exam_name") or "Paid Test Series",
-                        "banner": str(it.get("banner") or it.get("logo") or it.get("image") or "").replace("\\/", "/"),
-                        "total_tests": int(it.get("paidtest") or it.get("total_tests") or it.get("test_count") or 0),
-                        "price_inr": float(it.get("offer_price") or it.get("price") or 0),
-                        "source": "live_server", "is_enrolled": True,
-                        "updated_ts": _now_ts(), "updated_at": _now_str(),
-                    }
-                    series_map[sid] = doc
-                    core_db.sky_test_series_backup.update_one(
-                        {"coaching_slug": slug, "series_id": sid},
-                        {"$set": doc, "$setOnInsert": {"created_ts": _now_ts(), "created_at": _now_str()}},
-                        upsert=True,
-                    )
-
-        for bdoc in core_db.sky_test_series_backup.find({"coaching_slug": slug}):
-            sid = str(bdoc.get("series_id") or "")
-            if sid and sid not in series_map:
-                clean = _clean(bdoc)
-                clean["source"] = "mongodb_backup"
-                clean["restored_from_backup"] = True
-                series_map[sid] = clean
-
-        for vdb in vault_dbs:
-            try:
-                cols = set(vdb.list_collection_names())
-            except Exception:
-                continue
-            for scol in ("vault_series", "test_series", "vault_test_series"):
-                if scol not in cols:
+        # Step A: Live RWA Server Test Series (Works with user token OR public/worker fallback!)
+        ep_prefix = "/get/quiz_test_series?start=" if mode_q == "free" else "/get/test_series?start="
+        ep_suffix = "&exam_id=" if mode_q == "free" else "&search=&client_api_url=&exam_id="
+        for start_off in (0, 10, 20):
+            raw = _fetch_rwa_upstream(coaching, "", [f"{ep_prefix}{start_off}{ep_suffix}"], user_token, uid)
+            if not raw:
+                break
+            items = raw.get("data") if isinstance(raw, dict) else raw
+            if isinstance(items, dict):
+                items = items.get("test_series") or items.get("list") or items.get("items") or []
+            if not isinstance(items, list) or not items:
+                break
+            live_ok = True
+            for it in items:
+                if not isinstance(it, dict):
                     continue
-                for sd in vdb[scol].find({}).limit(400):
-                    sid = str(sd.get("series_id") or sd.get("id") or sd.get("examName") or "").strip()
-                    if sid and sid not in series_map:
-                        series_map[sid] = {
-                            "series_id": sid, "coaching_slug": slug,
-                            "title": sd.get("title") or sd.get("name") or sd.get("examName") or f"Series #{sid}",
-                            "category": sd.get("category") or "MongoDB Vault Backup",
-                            "banner": str(sd.get("logo") or sd.get("banner") or "").replace("\\/", "/"),
-                            "total_tests": int(sd.get("saved_tests_count") or sd.get("paidtest") or sd.get("total_tests") or 0),
-                            "price_inr": float(sd.get("offer_price") or sd.get("price") or sd.get("basePrice") or 0),
-                            "source": "mongodb_backup", "restored_from_backup": True,
-                            "updated_ts": int(sd.get("ts") or sd.get("updated_ts") or 0),
-                        }
+                sid = str(it.get("id") or it.get("series_id") or it.get("test_series_id") or "").strip()
+                if not sid:
+                    continue
+                doc = {
+                    "series_id": sid, "coaching_slug": slug,
+                    "title": it.get("title") or it.get("name") or f"Test Series #{sid}",
+                    "category": it.get("category") or it.get("exam_name") or ("Free Weekly Test" if mode_q == "free" else "Paid Test Series"),
+                    "banner": str(it.get("banner") or it.get("logo") or it.get("image") or "").replace("\\/", "/"),
+                    "total_tests": int(it.get("paidtest") or it.get("total_tests") or it.get("test_count") or 0),
+                    "price_inr": 0.0 if mode_q == "free" else float(it.get("offer_price") or it.get("price") or 0),
+                    "source": "live_server",
+                    "is_enrolled": True if mode_q == "free" else False,
+                    "updated_ts": _now_ts(), "updated_at": _now_str(),
+                }
+                series_map[sid] = doc
+                core_db.sky_test_series_backup.update_one(
+                    {"coaching_slug": slug, "series_id": sid},
+                    {"$set": doc, "$setOnInsert": {"created_ts": _now_ts(), "created_at": _now_str()}},
+                    upsert=True,
+                )
 
+        # Step B: MongoDB Backup Fallback (`sky_test_series_backup` + Rwa-app-main `vault_series`)
+        if mode_q != "free":
+            for bdoc in core_db.sky_test_series_backup.find({"coaching_slug": slug}):
+                sid = str(bdoc.get("series_id") or "")
+                if sid and sid not in series_map:
+                    clean = _clean(bdoc)
+                    clean["source"] = "mongodb_backup"
+                    clean["restored_from_backup"] = True
+                    series_map[sid] = clean
+
+            for vdb in vault_dbs:
+                try:
+                    cols = set(vdb.list_collection_names())
+                except Exception:
+                    continue
+                for scol in ("vault_series", "test_series", "vault_test_series"):
+                    if scol not in cols:
+                        continue
+                    for sd in vdb[scol].find({}).limit(400):
+                        sid = str(sd.get("series_id") or sd.get("id") or sd.get("examName") or "").strip()
+                        if sid and sid not in series_map:
+                            series_map[sid] = {
+                                "series_id": sid, "coaching_slug": slug,
+                                "title": sd.get("title") or sd.get("name") or sd.get("examName") or f"Series #{sid}",
+                                "category": sd.get("category") or "MongoDB Vault Backup",
+                                "banner": str(sd.get("logo") or sd.get("banner") or "").replace("\\/", "/"),
+                                "total_tests": int(sd.get("saved_tests_count") or sd.get("paidtest") or sd.get("total_tests") or 0),
+                                "price_inr": float(sd.get("offer_price") or sd.get("price") or sd.get("basePrice") or 0),
+                                "source": "mongodb_backup", "restored_from_backup": True,
+                                "updated_ts": int(sd.get("ts") or sd.get("updated_ts") or 0),
+                            }
+
+        # Apply Admin Access Rules (Default: free if no paid rule set so live/backup tests open immediately!)
         for sid, sdoc in series_map.items():
             rule = rules_map.get(sid) or {}
-            mode = str(rule.get("access_mode") or ("paid" if sdoc.get("price_inr", 0) > 0 else "free")).lower()
+            mode = str(rule.get("access_mode") or "free").lower()
             enr = enrolled_map.get(sid) or enrolled_map.get(sdoc.get("title", ""))
             sdoc["access_mode"] = mode
             sdoc["demo_count"] = int(rule.get("demo_count") or 5)
             sdoc["price_inr"] = float(rule.get("price_inr") if rule.get("price_inr") is not None else sdoc.get("price_inr", 0))
             sdoc["validity_days"] = int(rule.get("validity_days") or 365)
             sdoc["flash_sale_ends_ts"] = int(rule.get("flash_sale_ends_ts") or 0)
-            sdoc["is_enrolled"] = bool(enr) or bool(sdoc.get("is_enrolled")) or mode == "free"
+            sdoc["is_enrolled"] = bool(enr) or mode == "free" or (mode_q == "free")
             sdoc["enrollment"] = enr
 
+        # Step C: Native Raj CBT Exams
         cbt_exams = []
         seen_eids = set()
         for idx, ex in enumerate(core_db.cbt_exams.find({"coaching_slug": {"$in": [slug, "global"]}, "publish_status": {"$ne": "DRAFT"}}).sort("created_ts", DESCENDING)):
@@ -987,19 +1081,44 @@ def sky_paid_tests(slug):
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/vault-test-folders/<series_id>", methods=["GET"])
 def sky_vault_test_folders(slug, series_id):
+    """Fetches folders from Live RWA Server + MongoDB `vault_folders` backup merged."""
     try:
         core_db, base_course_dbs = _get_dbs()
         vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
+        user_token = (request.headers.get("X-User-Token") or request.args.get("token") or "").strip()
+        uid = (request.args.get("user_id") or "").strip()
+        coaching = core_db.coachings.find_one({"slug": slug}) or {}
+
         folders, seen = [], set()
+
+        # 1. Live RWA API folders
+        raw = _fetch_rwa_upstream(coaching, "", [f"/get/testseries_subjects?testseries_id={series_id}"], user_token, uid)
+        if isinstance(raw, dict) and isinstance(raw.get("data"), list):
+            for f in raw["data"]:
+                sub_id = str(f.get("subjectid") or f.get("subject_id") or "-1").strip()
+                if sub_id and sub_id not in seen:
+                    seen.add(sub_id)
+                    folders.append({
+                        "series_id": str(series_id),
+                        "subject_id": sub_id,
+                        "subject_name": f.get("subject_name") or f.get("name") or f"Folder #{sub_id}",
+                        "subject_logo": str(f.get("subject_logo") or "").replace("\\/", "/"),
+                        "source": "live_server",
+                    })
+
+        # 2. MongoDB Backup `vault_folders` merge
+        sid_vals = _id_variants(series_id)
         for vdb in vault_dbs:
             try:
                 if "vault_folders" not in vdb.list_collection_names():
                     continue
-                for f in vdb.vault_folders.find({"series_id": str(series_id)}):
-                    sub_id = str(f.get("subject_id") or f.get("subjectid") or "-1")
-                    if sub_id not in seen:
+                for f in vdb.vault_folders.find({"series_id": {"$in": sid_vals}}):
+                    sub_id = str(f.get("subject_id") or f.get("subjectid") or "-1").strip()
+                    if sub_id and sub_id not in seen:
                         seen.add(sub_id)
-                        folders.append(_clean(f))
+                        c = _clean(f)
+                        c["source"] = "mongodb_backup"
+                        folders.append(c)
             except Exception:
                 continue
         return jsonify({"ok": True, "folders": folders})
@@ -1009,23 +1128,62 @@ def sky_vault_test_folders(slug, series_id):
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/vault-test-titles/<series_id>", methods=["GET"])
 def sky_vault_test_titles(slug, series_id):
+    """Fetches test titles from Live RWA Server + MongoDB `vault_test_titles` backup merged."""
     try:
         core_db, base_course_dbs = _get_dbs()
         vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
+        user_token = (request.headers.get("X-User-Token") or request.args.get("token") or "").strip()
+        uid = (request.args.get("user_id") or "4756316").strip()
         sub_id = (request.args.get("subject_id") or "-1").strip()
+        coaching = core_db.coachings.find_one({"slug": slug}) or {}
+
         tests, seen = [], set()
-        q = {"series_id": str(series_id)}
+
+        # 1. Live RWA API test titles
+        raw = _fetch_rwa_upstream(
+            coaching, "",
+            [
+                f"/get/test_titlev2?testseriesid={series_id}&subject_id={sub_id}&chapter_id=-1&userid={uid}&search=&start=-1",
+                f"/get/test_titlev2?testseriesid={series_id}&subject_id={sub_id}&userid={uid}&search=&start=-1",
+            ],
+            user_token, uid,
+        )
+        live_arr = []
+        if isinstance(raw, dict):
+            live_arr = raw.get("data") or raw.get("test_titles") or []
+        elif isinstance(raw, list):
+            live_arr = raw
+        for t in (live_arr or []):
+            if not isinstance(t, dict):
+                continue
+            tid = str(t.get("id") or t.get("test_id") or "").strip()
+            if tid and tid not in seen:
+                seen.add(tid)
+                tests.append({
+                    **t,
+                    "test_id": tid,
+                    "id": tid,
+                    "series_id": str(series_id),
+                    "subject_id": sub_id,
+                    "source": "live_server",
+                })
+
+        # 2. MongoDB Backup `vault_test_titles` merge (recovers deleted tests!)
+        sid_vals = _id_variants(series_id)
+        q = {"series_id": {"$in": sid_vals}}
         if sub_id and sub_id != "-1":
-            q["subject_id"] = sub_id
+            q["subject_id"] = {"$in": _id_variants(sub_id)}
         for vdb in vault_dbs:
             try:
                 if "vault_test_titles" not in vdb.list_collection_names():
                     continue
                 for t in vdb.vault_test_titles.find(q):
-                    tid = str(t.get("test_id") or t.get("id") or "")
+                    tid = str(t.get("test_id") or t.get("id") or "").strip()
                     if tid and tid not in seen:
                         seen.add(tid)
-                        tests.append(_clean(t))
+                        c = _clean(t)
+                        c["source"] = "mongodb_backup"
+                        tests.append(c)
             except Exception:
                 continue
         return jsonify({"ok": True, "tests": tests})
@@ -1035,15 +1193,16 @@ def sky_vault_test_titles(slug, series_id):
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/vault-test-data/<test_id>", methods=["GET"])
 def sky_vault_test_data(slug, test_id):
+    """Reads archived full test Q-Bank from `vault_test_data` across ALL connected MongoDB Vaults."""
     try:
         core_db, base_course_dbs = _get_dbs()
         vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
-        tid = str(test_id).strip()
+        tid_vals = _id_variants(test_id)
         for vdb in vault_dbs:
             try:
                 if "vault_test_data" not in vdb.list_collection_names():
                     continue
-                doc = vdb.vault_test_data.find_one({"test_id": tid})
+                doc = vdb.vault_test_data.find_one({"test_id": {"$in": tid_vals}})
                 if doc:
                     return jsonify({"ok": True, "source": "mongodb_backup", "test_data": _clean(doc)})
             except Exception:
