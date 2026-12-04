@@ -113,7 +113,6 @@ def _get_all_vault_dbs(core_db, base_course_dbs):
     except Exception:
         pass
 
-    # Candidate DB names from Raj OS + Rwa-app-main + Database-main
     candidate_db_names = (
         os.environ.get("CONTENT_DB_NAME", "rwa_content_vault_db"),
         os.environ.get("DB_NAME", "rwa_sky_pro_db"),
@@ -139,7 +138,6 @@ def _get_all_vault_dbs(core_db, base_course_dbs):
 
     for d in dbs:
         _add_db_obj(d)
-        # Also inspect sibling vault DBs on same cluster client
         for cname in candidate_db_names:
             try:
                 sib = d.client[cname]
@@ -254,7 +252,7 @@ def _default_sky_config(slug):
         },
         "join_links": [
             {"id": "tg_main", "label": "Telegram Channel", "subtitle": "Daily PDFs & Backup Alerts", "url": "https://t.me/", "icon": "✈️", "color": "#0284c7", "order": 1, "enabled": True},
-            {"id": "wa_main", "label": "WhatsApp Channel", "subtitle": "Instant Class & Vacancy Updates", "url": "https://whatsapp.com/channel/", "icon": "💬", "color": "#16a34a", "order": 2, "enabled": True},
+            {"id": "wa_main", "label": "WhatsApp Channel", "subtitle": "Instant Class & Updates", "url": "https://whatsapp.com/channel/", "icon": "💬", "color": "#16a34a", "order": 2, "enabled": True},
             {"id": "yt_main", "label": "YouTube Channel", "subtitle": "Free Marathon & Live Classes", "url": "https://youtube.com/", "icon": "▶️", "color": "#dc2626", "order": 3, "enabled": True},
             {"id": "web_main", "label": "Official Website", "subtitle": "All Batches & Notes Portal", "url": "https://", "icon": "🌐", "color": "#2563eb", "order": 4, "enabled": True},
         ],
@@ -297,8 +295,8 @@ def _default_sky_config(slug):
         },
         "feature_toggles": {
             "paid_classes": True, "paid_test_series": True, "free_weekly_test": True,
-            "books": True, "pdf_notes": True, "syllabus_pyq": True, "create_test": True,
-            "daily_quiz": True, "saved_questions": True, "new_vacancy": True, "join_us": True,
+            "pdf_notes": True, "create_test": True,
+            "saved_questions": True, "join_us": True,
             "rank_calculator": True, "flashcards": True, "help_support": True,
             "course_requests": True, "reviews": True, "refer_earn": True,
         },
@@ -318,7 +316,10 @@ def _get_sky_config(core_db, slug):
         "maintenance", "version_control", "feature_toggles",
     ):
         if isinstance(doc.get(k), dict):
-            out[k] = {**base[k], **doc[k]}
+            if k == "feature_toggles":
+                out[k] = {fk: bool(doc[k].get(fk, fv)) for fk, fv in base[k].items()}
+            else:
+                out[k] = {**base[k], **doc[k]}
             if k == "branding":
                 for subk in ("apk_install_bar", "exam_countdown"):
                     if isinstance(doc[k].get(subk), dict):
@@ -741,7 +742,6 @@ def sky_paid_courses(slug):
                     "enrollment": enr,
                 }
 
-        # Live Coaching Server Paid Courses (via user's own login token)
         coaching = core_db.coachings.find_one({"slug": slug}) or {}
         live_synced = 0
         if user_token:
@@ -869,7 +869,6 @@ def sky_paid_tests(slug):
         series_map = {}
         live_ok = False
 
-        # Step A: Live Server Test Series + Auto-Backup into sky_test_series_backup
         if user_token:
             raw = _fetch_rwa_upstream(
                 coaching, "my_test_series",
@@ -904,7 +903,6 @@ def sky_paid_tests(slug):
                         upsert=True,
                     )
 
-        # Step B: Automatic Fallback from Rwa-app-main's exact `vault_series` & `sky_test_series_backup`
         for bdoc in core_db.sky_test_series_backup.find({"coaching_slug": slug}):
             sid = str(bdoc.get("series_id") or "")
             if sid and sid not in series_map:
@@ -947,7 +945,6 @@ def sky_paid_tests(slug):
             sdoc["is_enrolled"] = bool(enr) or bool(sdoc.get("is_enrolled")) or mode == "free"
             sdoc["enrollment"] = enr
 
-        # Step C: Native Raj CBT Exams + Exact `vault_test_titles` Backup Tests
         cbt_exams = []
         seen_eids = set()
         for idx, ex in enumerate(core_db.cbt_exams.find({"coaching_slug": {"$in": [slug, "global"]}, "publish_status": {"$ne": "DRAFT"}}).sort("created_ts", DESCENDING)):
@@ -1969,7 +1966,7 @@ def admin_sky_hub(slug):
     core_db, _ = _get_dbs()
     if request.method == "POST":
         body = request.get_json(silent=True) or {}
-        hid, ht = str(body.get("item_id") or f"hub_{uuid.uuid4().hex[:8]}"), str(body.get("hub_type") or "vacancies")
+        hid, ht = str(body.get("item_id") or f"hub_{uuid.uuid4().hex[:8]}"), str(body.get("hub_type") or "pdf_notes")
         doc = {
             "item_id": hid, "coaching_slug": slug, "hub_type": ht, "title": str(body.get("title") or ""),
             "subtitle": str(body.get("subtitle") or ""), "category": str(body.get("category") or "General"),
