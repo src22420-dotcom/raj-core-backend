@@ -1,17 +1,6 @@
 # =========================================================================
-# RAJ PROJECT — FINAL UNIFIED RWA SKY BACKEND | FILE 1/4: bp_rwa_sky.py
+# RAJ PROJECT — FINAL UNIFIED RWA SKY BACKEND | bp_rwa_sky.py (CRASH-PROOF)
 # Zero Old-Code Modification — Standalone Blueprint Engine
-# Deeply Integrated With:
-#  - Exact index(14) + Admin.html Purchase System (Dual UPI 1/2 Rotate,
-#    Custom/Auto QR, %/₹ Coupons, 12-Digit UTR Guard, XXXX Activation Codes,
-#    Revenue + Manual Minus, Ban 2H/5H/8H/Perm + Manual Unlock/Lock)
-#  - Exact Rwa-app-main Backup Schema (rwa_content_vault_db: vault_series,
-#    vault_folders, vault_test_titles, vault_test_data) Auto-Fallback!
-#  - Multi-MongoDB Course Vault Auto-Fetch + Live Server Paid Course Merge
-#  - All RWA Sky A-to-Z Admin Controls: Paid/Free/N-Demo, Refer Coins,
-#    3-State Video Status, Course & Test Progress, 2-Way Support & Required
-#    Desk, Reviews, Bookmarks/Mistakes, Dynamic Join Us, Backup Popup,
-#    Newest-First Banners, Auto Deep-Link Notifications, Maintenance & Version
 # =========================================================================
 
 import os
@@ -21,10 +10,14 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
-import certifi
 import requests
 from flask import Blueprint, jsonify, request
 from pymongo import DESCENDING, MongoClient
+
+try:
+    import certifi
+except Exception:
+    certifi = None
 
 bp_rwa_sky = Blueprint("bp_rwa_sky", __name__)
 
@@ -59,6 +52,15 @@ def _clean(doc):
     return d
 
 
+def _mongo_kwargs(timeout_ms=10000):
+    kw = {"tls": True, "retryWrites": True, "serverSelectionTimeoutMS": timeout_ms}
+    if certifi is not None:
+        kw["tlsCAFile"] = certifi.where()
+    else:
+        kw["tlsAllowInvalidCertificates"] = True
+    return kw
+
+
 def _get_dbs():
     if _DB_CACHE["core"] is not None:
         return _DB_CACHE["core"], _DB_CACHE["courses"]
@@ -77,7 +79,7 @@ def _get_dbs():
     uri = (os.environ.get("MONGO_URI") or os.environ.get("MONGO_URI_1") or "").strip()
     if not uri:
         raise RuntimeError("MONGO_URI environment variable is missing")
-    cli = MongoClient(uri, tls=True, tlsCAFile=certifi.where(), retryWrites=True, serverSelectionTimeoutMS=10000)
+    cli = MongoClient(uri, **_mongo_kwargs(10000))
     core_name = os.environ.get("CORE_DB_NAME", "raj_core_os_db")
     course_name = os.environ.get("COURSE_DB_NAME", "raj_course_vault_db")
     _DB_CACHE["core"] = cli[core_name]
@@ -152,9 +154,7 @@ def _get_all_vault_dbs(core_db, base_course_dbs):
         seen_uris.add(u)
         try:
             if u not in _DB_CACHE["extra_clients"]:
-                _DB_CACHE["extra_clients"][u] = MongoClient(
-                    u, tls=True, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=6000
-                )
+                _DB_CACHE["extra_clients"][u] = MongoClient(u, **_mongo_kwargs(6000))
             cli = _DB_CACHE["extra_clients"][u]
             try:
                 _add_db_obj(cli.get_default_database())
@@ -222,13 +222,12 @@ def _default_sky_config(slug):
             },
             "exam_countdown": {"enabled": True, "exam_name": "SSC GD 2027", "target_date": "2027-02-20"},
         },
-        # Exact index(14).html + Admin.html Dual UPI Rotation + QR + Payment Instructions
         "payment_config": {
             "upi1": "",
             "upi2": "",
-            "mode": "rotate",          # rotate | upi1 | upi2
-            "currentTurn": 1,          # toggles 1 <-> 2
-            "qrLink": "",              # optional direct QR URL; auto-generates QR if empty
+            "mode": "rotate",
+            "currentTurn": 1,
+            "qrLink": "",
             "merchant_name": "RWA Sky Portal",
             "instructions": "Click 'Pay Now with UPI App' or scan QR Code. Payment ke baad 12-Digit UTR / Reference Number niche enter karke Submit karein.",
         },
@@ -362,7 +361,7 @@ def _create_auto_notification(core_db, slug, title, message, action_type, action
         "title": str(title)[:180],
         "message": str(message)[:2000],
         "image_url": str(image_url or ""),
-        "action_type": str(action_type or "none"),  # course | test_series | test | tab | url | none
+        "action_type": str(action_type or "none"),
         "action_id": str(action_id or ""),
         "action_label": "Open Now →" if action_type in ("course", "test_series", "test", "tab", "url") else "",
         "target_type": str(target_type or "all"),
@@ -378,7 +377,6 @@ def _create_auto_notification(core_db, slug, title, message, action_type, action
 
 
 def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id="", extra_params=None):
-    """Fetches from configured coaching API OR default rozgarapinew.teachx.in safely."""
     api_cfg = (coaching or {}).get("api_config") or {}
     eps = (coaching or {}).get("endpoints") or {}
     ep = eps.get(ep_key) or {}
@@ -531,6 +529,14 @@ def _check_user_ban(core_db, slug, uid, phone=""):
         "until_str": u.get("ban_until_str") or "Permanently Banned",
         "reason": u.get("reason") or "Account suspended by Admin.",
     }
+
+
+# =========================================================================
+# 0. LIVE HEALTH CHECK (VERIFY BLUEPRINT REGISTRATION)
+# =========================================================================
+@bp_rwa_sky.route("/api/v1/sky/health", methods=["GET"])
+def sky_health():
+    return jsonify({"ok": True, "engine": "bp_rwa_sky", "status": "live", "time": _now_str()})
 
 
 # =========================================================================
@@ -734,7 +740,7 @@ def sky_paid_courses(slug):
                     "price_inr": float(rule.get("price_inr") if rule.get("price_inr") is not None else item["price_inr"]),
                     "mrp_inr": float(rule.get("mrp_inr") or 0),
                     "validity_days": int(rule.get("validity_days") or 365),
-                    "access_mode": mode,  # free | paid | demo
+                    "access_mode": mode,
                     "demo_count": int(rule.get("demo_count") or 5),
                     "flash_sale_ends_ts": int(rule.get("flash_sale_ends_ts") or 0),
                     "flash_sale_label": str(rule.get("flash_sale_label") or ""),
@@ -792,7 +798,6 @@ def sky_paid_courses(slug):
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/vault-course/<course_id>/tree", methods=["GET"])
 def sky_vault_course_tree(slug, course_id):
-    """Auto-fetches Subjects -> Topics -> Lectures from ANY connected Course Vault MongoDB."""
     try:
         core_db, base_course_dbs = _get_dbs()
         vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
@@ -982,7 +987,6 @@ def sky_paid_tests(slug):
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/vault-test-folders/<series_id>", methods=["GET"])
 def sky_vault_test_folders(slug, series_id):
-    """Exact Rwa-app-main `vault_folders` reader for MongoDB backup fallback."""
     try:
         core_db, base_course_dbs = _get_dbs()
         vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
@@ -1005,7 +1009,6 @@ def sky_vault_test_folders(slug, series_id):
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/vault-test-titles/<series_id>", methods=["GET"])
 def sky_vault_test_titles(slug, series_id):
-    """Exact Rwa-app-main `vault_test_titles` reader for MongoDB backup fallback."""
     try:
         core_db, base_course_dbs = _get_dbs()
         vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
@@ -1032,7 +1035,6 @@ def sky_vault_test_titles(slug, series_id):
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/vault-test-data/<test_id>", methods=["GET"])
 def sky_vault_test_data(slug, test_id):
-    """Exact Rwa-app-main `vault_test_data` full Q-Bank reader when live server removes a test!"""
     try:
         core_db, base_course_dbs = _get_dbs()
         vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
