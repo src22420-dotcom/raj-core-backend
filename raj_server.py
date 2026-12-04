@@ -16,7 +16,8 @@ import traceback
 from flask import Flask, Response, g, jsonify, request
 from pymongo import ASCENDING, DESCENDING
 from waitress import serve
-
+from bp_rwa_sky import bp_rwa_sky
+app.register_blueprint(bp_rwa_sky)
 from bp_admin_ops import bp_admin_ops
 from bp_coaching_cms import bp_coaching_cms
 from bp_termux_kit import bp_termux_kit
