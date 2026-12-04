@@ -1,9 +1,9 @@
 # =========================================================================
-# RAJ PROJECT — FINAL UNIFIED RWA SKY BACKEND | FILE 2/2: bp_rwa_sky.py
-# Exact Old RWA Headers & Cookies + proplayer.allswbatch22 Primary Proxy
-# + No-Store Anti-304 Cache Guard + Cloud Token Pool (ENCv1 Auto-Decrypt)
+# RAJ PROJECT — FINAL UNIFIED RWA SKY BACKEND | FILE 1/2: bp_rwa_sky.py
+# Exact Old Sky Portal Flow: User Live RWA Paid Courses (Auto JWT UID)
+# + Cloud Token Pool (ENCv1 Auto-Decrypt) + proplayer.allswbatch22 Proxy
 # + Multi-MongoDB Course Vault Auto-Fetch + Test Backup Auto-Fallback
-# + Exact Index(14)/Admin.html Purchase, UTR, Dual UPI, QR, Codes & Ban
+# + No-Store Anti-304 Guard + Exact Index(14)/Admin.html Purchase Engine
 # =========================================================================
 
 import base64
@@ -291,7 +291,7 @@ def _collect_cloud_tokens(core_db, vault_dbs, slug, include_expired=False):
         if exp and not include_expired:
             return
         seen.add(tok)
-        res_uid = str(uid or _extract_jwt_uid(tok) or "").strip()
+        res_uid = str(_extract_jwt_uid(tok) or uid or "").strip()
         tokens.append({
             "userId": res_uid,
             "id": res_uid,
@@ -332,7 +332,7 @@ def _auto_save_cloud_token(core_db, slug, user_id, jwt_token, owner_name="Studen
     if len(tok) < 20 or _is_jwt_expired(tok):
         return
     th = _token_hash(tok)
-    uid = str(user_id or _extract_jwt_uid(tok) or "").strip()
+    uid = str(_extract_jwt_uid(tok) or user_id or "").strip()
     try:
         core_db.sky_cloud_tokens.update_one(
             {"token_hash": th},
@@ -510,10 +510,11 @@ def _create_auto_notification(core_db, slug, title, message, action_type, action
 
 def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id="", extra_params=None):
     """
-    Exact Old RWA Portal Request Chain:
+    Exact Old Sky Portal Upstream Fetcher:
+    Returns (json_data, auth_rejected_bool).
     1. Direct GET with exact Appx headers + Cookie (base_url, Authorization, User-ID).
-       - Stops cleanly on 401 (rejected token — zero proxy spam).
-    2. Primary Proxy: proplayer.allswbatch22.workers.dev/proxy?url= (forwarding exact headers & cookies).
+       - If HTTP 401 or JSON status == 401, stops cleanly (marks token rejected, no proxy spam!).
+    2. Primary Proxy: proplayer.allswbatch22.workers.dev/proxy?url=
     3. Secondary Cookie Worker: test.src22420.workers.dev/?url=...
     """
     api_cfg = (coaching or {}).get("api_config") or {}
@@ -528,7 +529,7 @@ def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id
         if fp not in paths:
             paths.append(fp)
 
-    uid_str = str(user_id or _extract_jwt_uid(user_token) or "4756316").strip()
+    uid_str = str(_extract_jwt_uid(user_token) or user_id or "4756316").strip()
     ctx = {"token": user_token, "uid": uid_str, **(extra_params or {})}
 
     base_url_enc = quote(base_url + "/", safe="")
@@ -557,42 +558,61 @@ def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id
         headers[ak] = f"{ap}{user_token}" if (ap and not user_token.lower().startswith(ap.strip().lower())) else user_token
     headers[str(api_cfg.get("uid_header_key") or "User-ID").strip()] = uid_str
 
+    auth_rejected = False
+
+    def _inspect_json(j):
+        nonlocal auth_rejected
+        if isinstance(j, dict):
+            st = str(j.get("status") or "")
+            msg = str(j.get("message") or j.get("msg") or "").lower()
+            if st in ("401", "403") or "invalid token" in msg or "unauthorized" in msg or "token expired" in msg:
+                auth_rejected = True
+                return None
+            if j.get("data") or j.get("test_titles"):
+                return j
+        elif isinstance(j, list) and len(j) > 0:
+            return j
+        return None
+
     for raw_p in paths:
         p = raw_p
         for k, v in ctx.items():
             p = p.replace("{" + str(k) + "}", str(v or ""))
         url = p if p.startswith("http") else f"{base_url}/{p.lstrip('/')}"
 
-        # 1. Direct upstream fetch with exact Appx headers + cookies
+        # 1. Direct upstream fetch
         try:
-            r = requests.get(url, headers=headers, timeout=10)
+            r = requests.get(url, headers=headers, timeout=9)
             if r.status_code == 401:
-                continue
+                auth_rejected = True
+                return None, True
             if r.ok:
-                j = r.json()
-                if isinstance(j, dict) and (j.get("data") or j.get("test_titles")):
-                    return j
-                if isinstance(j, list) and len(j) > 0:
-                    return j
+                ok_j = _inspect_json(r.json())
+                if ok_j is not None:
+                    return ok_j, False
+                if auth_rejected:
+                    return None, True
+                continue  # Clean 200 with empty data -> try next path without spamming proxies
         except Exception:
             pass
 
         # 2. Primary Proxy: proplayer.allswbatch22.workers.dev/proxy?url=
         try:
             p_url = f"{PROXY_ALL_RAW}{quote(url, safe='')}"
-            r = requests.get(p_url, headers=headers, timeout=12)
+            r = requests.get(p_url, headers=headers, timeout=10)
             if r.status_code == 401:
-                continue
+                auth_rejected = True
+                return None, True
             if r.ok:
-                j = r.json()
-                if isinstance(j, dict) and (j.get("data") or j.get("test_titles")):
-                    return j
-                if isinstance(j, list) and len(j) > 0:
-                    return j
+                ok_j = _inspect_json(r.json())
+                if ok_j is not None:
+                    return ok_j, False
+                if auth_rejected:
+                    return None, True
         except Exception:
             pass
 
-        # 3. Secondary Cookie Worker Fallback: test.src22420.workers.dev
+        # 3. Secondary Cookie Worker Fallback
         try:
             wbase = RWA_DEDICATED_WORKER
             sep = "&" if "?" in wbase else "?"
@@ -603,16 +623,17 @@ def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id
                 f"&uid={quote(uid_str, safe='')}"
                 f"&base_url={base_url_enc}"
             )
-            r = requests.get(wurl, timeout=12)
+            r = requests.get(wurl, timeout=10)
             if r.ok:
-                j = r.json()
-                if isinstance(j, dict) and (j.get("data") or j.get("test_titles")):
-                    return j
-                if isinstance(j, list) and len(j) > 0:
-                    return j
+                ok_j = _inspect_json(r.json())
+                if ok_j is not None:
+                    return ok_j, False
+                if auth_rejected:
+                    return None, True
         except Exception:
             continue
-    return None
+
+    return None, auth_rejected
 
 
 def _ensure_user_wallet(core_db, slug, user_id, name="", phone="", referred_by=""):
@@ -892,7 +913,7 @@ def sky_session_register(slug):
 
 
 # =========================================================================
-# 2. PAID COURSES (AUTO COURSE VAULT + USER TOKEN + CLOUD TOKEN POOL MERGE)
+# 2. PAID COURSES (AUTO COURSE VAULT + USER'S LIVE RWA COURSES + CLOUD POOL)
 # =========================================================================
 def _read_vault_courses_from_db(vdb, slug):
     found = []
@@ -952,6 +973,7 @@ def sky_paid_courses(slug):
 
         rules_map = {str(r["item_id"]): _clean(r) for r in core_db.sky_access_rules.find({"coaching_slug": slug, "item_type": "course"})}
         enrolled_map = _get_user_access_map(core_db, slug, uid)
+        cloud_tokens = _collect_cloud_tokens(core_db, vault_dbs, slug, include_expired=False)
 
         vault_map = {}
         for vdb in vault_dbs:
@@ -975,49 +997,55 @@ def sky_paid_courses(slug):
                     "enrollment": enr,
                 }
 
+        # Live RWA Paid Courses for the logged-in user (using exact numeric JWT UID first!)
         coaching = core_db.coachings.find_one({"slug": slug}) or {}
         live_synced = 0
-        if user_token and not _is_jwt_expired(user_token):
-            t_uid = uid or _extract_jwt_uid(user_token) or "4756316"
-            raw = _fetch_rwa_upstream(
-                coaching, "my_courses",
-                ["/get/mycourseweb?userid={uid}", "/get/mycourse?userid={uid}"],
-                user_token, t_uid,
-            )
-            items = []
-            if isinstance(raw, dict):
-                d = raw.get("data")
-                items = d if isinstance(d, list) else (d.get("courses") or d.get("my_courses") or d.get("list") or [] if isinstance(d, dict) else [])
-            elif isinstance(raw, list):
-                items = raw
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                cid = str(it.get("id") or it.get("course_id") or it.get("batch_id") or "").strip()
-                if not cid:
-                    continue
-                live_synced += 1
-                title = it.get("course_name") or it.get("title") or it.get("name") or f"Batch #{cid}"
-                logo = str(it.get("course_thumbnail") or it.get("exam_logo") or it.get("image") or it.get("banner") or "").replace("\\/", "/")
-                if cid in vault_map:
-                    vault_map[cid]["source"] = "vault_and_live"
-                    vault_map[cid]["is_enrolled"] = True
-                    vault_map[cid]["user_owned_live"] = True
-                    if not vault_map[cid]["exam_logo"] and logo:
-                        vault_map[cid]["exam_logo"] = logo
-                else:
-                    vault_map[cid] = {
-                        "course_id": cid, "course_name": title,
-                        "category": it.get("exam_name") or it.get("category") or "My RWA Paid Batch",
-                        "exam_logo": logo, "price_inr": float(it.get("price") or 0), "mrp_inr": 0,
-                        "validity_days": 365, "access_mode": "free", "demo_count": 5,
-                        "flash_sale_ends_ts": 0, "flash_sale_label": "",
-                        "is_enrolled": True, "user_owned_live": True,
-                        "enrollment": {"expires_at": "RWA Account Active", "days_left": 365},
-                        "total_videos": int(it.get("total_videos") or it.get("video_count") or 0),
-                        "test_series_id": str(it.get("test_series_id") or ""),
-                        "source": "live_server", "created_ts": _now_ts(),
-                    }
+        user_token_status = "missing"
+        if user_token:
+            if _is_jwt_expired(user_token):
+                user_token_status = "expired"
+            else:
+                t_uid = _extract_jwt_uid(user_token) or uid or "4756316"
+                raw, rejected = _fetch_rwa_upstream(
+                    coaching, "my_courses",
+                    ["/get/mycourseweb?userid={uid}", "/get/mycourse?userid={uid}"],
+                    user_token, t_uid,
+                )
+                user_token_status = "expired" if rejected else "valid"
+                items = []
+                if isinstance(raw, dict):
+                    d = raw.get("data")
+                    items = d if isinstance(d, list) else (d.get("courses") or d.get("my_courses") or d.get("list") or [] if isinstance(d, dict) else [])
+                elif isinstance(raw, list):
+                    items = raw
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    cid = str(it.get("id") or it.get("course_id") or it.get("batch_id") or "").strip()
+                    if not cid:
+                        continue
+                    live_synced += 1
+                    title = it.get("course_name") or it.get("title") or it.get("name") or f"Batch #{cid}"
+                    logo = str(it.get("course_thumbnail") or it.get("exam_logo") or it.get("image") or it.get("banner") or "").replace("\\/", "/")
+                    if cid in vault_map:
+                        vault_map[cid]["source"] = "vault_and_live"
+                        vault_map[cid]["is_enrolled"] = True
+                        vault_map[cid]["user_owned_live"] = True
+                        if not vault_map[cid]["exam_logo"] and logo:
+                            vault_map[cid]["exam_logo"] = logo
+                    else:
+                        vault_map[cid] = {
+                            "course_id": cid, "course_name": title,
+                            "category": it.get("exam_name") or it.get("category") or "My RWA Paid Batch",
+                            "exam_logo": logo, "price_inr": float(it.get("price") or 0), "mrp_inr": 0,
+                            "validity_days": 365, "access_mode": "free", "demo_count": 5,
+                            "flash_sale_ends_ts": 0, "flash_sale_label": "",
+                            "is_enrolled": True, "user_owned_live": True,
+                            "enrollment": {"expires_at": "RWA Account Active", "days_left": 365},
+                            "total_videos": int(it.get("total_videos") or it.get("video_count") or 0),
+                            "test_series_id": str(it.get("test_series_id") or ""),
+                            "source": "live_server", "created_ts": _now_ts(),
+                        }
 
         combos = [_clean(cb) for cb in core_db.sky_combos.find({"coaching_slug": slug, "active": {"$ne": False}}).sort("created_ts", DESCENDING)]
         courses = sorted(vault_map.values(), key=lambda x: (1 if x.get("user_owned_live") else 0, int(x.get("created_ts") or 0)), reverse=True)
@@ -1025,6 +1053,8 @@ def sky_paid_courses(slug):
             "ok": True,
             "total": len(courses),
             "live_synced": live_synced,
+            "user_token_status": user_token_status,
+            "cloud_tokens": [{"userId": t["userId"], "id": t["id"], "label": "Cloud Server", "token": t["token"]} for t in cloud_tokens],
             "access_rules": rules_map,
             "enrollments": enrolled_map,
             "courses": courses,
@@ -1118,7 +1148,7 @@ def sky_paid_tests(slug):
         coaching = core_db.coachings.find_one({"slug": slug}) or {}
 
         active_tok = user_token if (user_token and not _is_jwt_expired(user_token)) else ""
-        active_uid = uid or _extract_jwt_uid(active_tok)
+        active_uid = _extract_jwt_uid(active_tok) or uid
         if not active_tok:
             pool = _collect_cloud_tokens(core_db, vault_dbs, slug, include_expired=False)
             if pool:
@@ -1134,7 +1164,7 @@ def sky_paid_tests(slug):
         ep_prefix = "/get/quiz_test_series?start=" if mode_q == "free" else "/get/test_series?start="
         ep_suffix = "&exam_id=" if mode_q == "free" else "&search=&client_api_url=&exam_id="
         for start_off in (0, 10, 20):
-            raw = _fetch_rwa_upstream(coaching, "", [f"{ep_prefix}{start_off}{ep_suffix}"], active_tok, active_uid)
+            raw, _ = _fetch_rwa_upstream(coaching, "", [f"{ep_prefix}{start_off}{ep_suffix}"], active_tok, active_uid)
             if not raw:
                 break
             items = raw.get("data") if isinstance(raw, dict) else raw
@@ -1254,14 +1284,14 @@ def sky_vault_test_folders(slug, series_id):
         coaching = core_db.coachings.find_one({"slug": slug}) or {}
 
         active_tok = user_token if (user_token and not _is_jwt_expired(user_token)) else ""
-        active_uid = uid or _extract_jwt_uid(active_tok)
+        active_uid = _extract_jwt_uid(active_tok) or uid
         if not active_tok:
             pool = _collect_cloud_tokens(core_db, vault_dbs, slug, include_expired=False)
             if pool:
                 active_tok, active_uid = pool[0]["token"], pool[0]["userId"]
 
         folders, seen = [], set()
-        raw = _fetch_rwa_upstream(coaching, "", [f"/get/testseries_subjects?testseries_id={series_id}"], active_tok, active_uid)
+        raw, _ = _fetch_rwa_upstream(coaching, "", [f"/get/testseries_subjects?testseries_id={series_id}"], active_tok, active_uid)
         if isinstance(raw, dict) and isinstance(raw.get("data"), list):
             for f in raw["data"]:
                 sub_id = str(f.get("subjectid") or f.get("subject_id") or "-1").strip()
@@ -1304,14 +1334,14 @@ def sky_vault_test_titles(slug, series_id):
         coaching = core_db.coachings.find_one({"slug": slug}) or {}
 
         active_tok = user_token if (user_token and not _is_jwt_expired(user_token)) else ""
-        active_uid = uid or _extract_jwt_uid(active_tok)
+        active_uid = _extract_jwt_uid(active_tok) or uid
         if not active_tok:
             pool = _collect_cloud_tokens(core_db, vault_dbs, slug, include_expired=False)
             if pool:
                 active_tok, active_uid = pool[0]["token"], pool[0]["userId"]
 
         tests, seen = [], set()
-        raw = _fetch_rwa_upstream(
+        raw, _ = _fetch_rwa_upstream(
             coaching, "",
             [
                 f"/get/test_titlev2?testseriesid={series_id}&subject_id={sub_id}&chapter_id=-1&userid={active_uid}&search=&start=-1",
