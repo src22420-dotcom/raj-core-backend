@@ -1,10 +1,13 @@
 # =========================================================================
 # RAJ PROJECT — FINAL UNIFIED RWA SKY BACKEND | FILE 1/2: bp_rwa_sky.py
-# Live RWA Server (Direct + Cloudflare Worker Fallback) + Multi-MongoDB
-# Course Vault Auto-Fetch + rwa_content_vault_db Test Backup Auto-Fallback
+# Exact Old App Cloud Token Pool + ENCv1 Auto-Decrypt + Live RWA Server
+# + Multi-MongoDB Course Vault Auto-Fetch + Test Backup Auto-Fallback
 # + Exact Index(14)/Admin.html Purchase, UTR, Dual UPI, QR, Codes & Ban
 # =========================================================================
 
+import base64
+import hashlib
+import json
 import os
 import random
 import string
@@ -22,6 +25,11 @@ try:
 except Exception:
     certifi = None
 
+try:
+    from cryptography.fernet import Fernet
+except Exception:
+    Fernet = None
+
 bp_rwa_sky = Blueprint("bp_rwa_sky", __name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -32,7 +40,7 @@ RWA_DEDICATED_WORKER = os.environ.get("WORKER_PROXY_HEALTH_URL", "https://test.s
 
 
 # =========================================================================
-# CORE HELPERS (TIME, MULTI-MONGODB AUTO-CONNECTOR, ID MATCH & ADMIN GUARD)
+# CORE HELPERS (TIME, JWT EXPIRY, ENCv1 DECRYPT, MULTI-MONGODB & AUTH)
 # =========================================================================
 def _now_ist():
     return datetime.now(IST)
@@ -59,12 +67,73 @@ def _clean(doc):
 
 
 def _id_variants(val):
-    """Matches both string '571' and integer 571 in MongoDB Vault collections."""
     s = str(val or "").strip()
     out = [s] if s else []
     if s.isdigit():
         out.append(int(s))
     return out
+
+
+def _token_hash(tok):
+    return hashlib.sha256(str(tok or "").strip().encode("utf-8")).hexdigest()
+
+
+def _decrypt_legacy_field(value):
+    """Decrypts old Rwa-app-main `ENCv1:` Fernet-encrypted JWT tokens seamlessly."""
+    if not value:
+        return ""
+    s = str(value).strip()
+    if not s.startswith("ENCv1:") or Fernet is None:
+        return s
+    raw = s[6:].encode("utf-8")
+    candidate_keys = []
+    env_k = (os.environ.get("DB_ENC_KEY") or "").strip()
+    if env_k:
+        candidate_keys.append(env_k)
+    candidate_keys.append("RWA_MONGO_AT_REST_FERNET_2026_KEY_55")
+    for k in candidate_keys:
+        try:
+            f_key = base64.urlsafe_b64encode(hashlib.sha256(k.encode("utf-8")).digest())
+            return Fernet(f_key).decrypt(raw).decode("utf-8").strip()
+        except Exception:
+            continue
+    return ""
+
+
+def _is_jwt_expired(jwt_str, grace_sec=30):
+    s = str(jwt_str or "").strip()
+    if not s or "." not in s:
+        return True
+    try:
+        parts = s.split(".")
+        if len(parts) < 2:
+            return True
+        b64 = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(b64).decode("utf-8"))
+        exp = payload.get("exp")
+        if exp is None:
+            return False
+        return time.time() > (int(exp) - grace_sec)
+    except Exception:
+        return True
+
+
+def _extract_jwt_uid(jwt_str):
+    s = str(jwt_str or "").strip()
+    if not s or "." not in s:
+        return ""
+    try:
+        parts = s.split(".")
+        b64 = parts[1] + "=" * (-len(parts[1]) % 4)
+        p = json.loads(base64.urlsafe_b64decode(b64).decode("utf-8"))
+        uid = p.get("id") or p.get("userid") or p.get("user_id")
+        if uid:
+            return str(uid)
+        if p.get("session") and "." in str(p["session"]):
+            return _extract_jwt_uid(str(p["session"]))
+    except Exception:
+        pass
+    return ""
 
 
 def _mongo_kwargs(timeout_ms=10000):
@@ -123,7 +192,6 @@ def _collect_env_extra_uris():
 
 
 def _get_all_vault_dbs(core_db, base_course_dbs):
-    """Auto-connects base shards + env URIs + Admin Multi-MongoDB URLs across Course & Test Vault DBs."""
     dbs = list(base_course_dbs or [])
     if core_db is not None:
         dbs.append(core_db)
@@ -197,6 +265,78 @@ def _get_all_vault_dbs(core_db, base_course_dbs):
     return final_dbs
 
 
+def _collect_cloud_tokens(core_db, vault_dbs, slug, include_expired=False):
+    """Collects active live JWT tokens from sky_cloud_tokens + scanner_tokens + legacy admin_tokens."""
+    tokens = []
+    seen = set()
+
+    def _try_add(raw_tok, uid="", label="Cloud Server", source="pool"):
+        tok = _decrypt_legacy_field(raw_tok)
+        if not tok or len(tok) < 20 or tok in seen:
+            return
+        exp = _is_jwt_expired(tok)
+        if exp and not include_expired:
+            return
+        seen.add(tok)
+        res_uid = str(uid or _extract_jwt_uid(tok) or "").strip()
+        tokens.append({
+            "userId": res_uid,
+            "id": res_uid,
+            "token": tok,
+            "label": "Cloud Server",
+            "source": source,
+            "is_expired": exp,
+        })
+
+    # 1. Dedicated sky_cloud_tokens
+    try:
+        for d in core_db.sky_cloud_tokens.find({"coaching_slug": {"$in": [slug, "global"]}, "active": {"$ne": False}}).sort("ts", DESCENDING):
+            _try_add(d.get("token"), d.get("userId") or d.get("user_id"), source=d.get("source", "sky_pool"))
+    except Exception:
+        pass
+
+    # 2. Scan all connected Vault / User DBs for `scanner_tokens` and `admin_tokens`
+    for vdb in vault_dbs:
+        try:
+            cols = set(vdb.list_collection_names())
+        except Exception:
+            continue
+        if "scanner_tokens" in cols:
+            try:
+                for d in vdb.scanner_tokens.find({"active": {"$ne": False}}):
+                    _try_add(d.get("token"), d.get("user_id") or d.get("userId"), source="scanner_tokens")
+            except Exception:
+                pass
+        if "admin_tokens" in cols:
+            try:
+                for d in vdb.admin_tokens.find({"active": {"$ne": False}}):
+                    _try_add(d.get("token"), d.get("userId") or d.get("id") or d.get("user_id"), source="admin_tokens")
+            except Exception:
+                pass
+    return tokens
+
+
+def _auto_save_cloud_token(core_db, slug, user_id, jwt_token, owner_name="Student"):
+    tok = str(jwt_token or "").strip()
+    if len(tok) < 20 or _is_jwt_expired(tok):
+        return
+    th = _token_hash(tok)
+    uid = str(user_id or _extract_jwt_uid(tok) or "").strip()
+    try:
+        core_db.sky_cloud_tokens.update_one(
+            {"token_hash": th},
+            {"$set": {
+                "token_hash": th, "coaching_slug": slug, "userId": uid,
+                "owner_name": owner_name, "label": "Cloud Server",
+                "token": tok, "source": "auto_user_login", "active": True,
+                "added_at": _now_str(), "ts": _now_ts(),
+            }},
+            upsert=True,
+        )
+    except Exception:
+        pass
+
+
 def _is_admin():
     master_keys = {
         k.strip()
@@ -247,30 +387,19 @@ def _default_sky_config(slug):
             "exam_countdown": {"enabled": True, "exam_name": "SSC GD 2027", "target_date": "2027-02-20"},
         },
         "payment_config": {
-            "upi1": "",
-            "upi2": "",
-            "mode": "rotate",
-            "currentTurn": 1,
-            "qrLink": "",
+            "upi1": "", "upi2": "", "mode": "rotate", "currentTurn": 1, "qrLink": "",
             "merchant_name": "RWA Sky Portal",
             "instructions": "Click 'Pay Now with UPI App' or scan QR Code. Payment ke baad 12-Digit UTR / Reference Number niche enter karke Submit karein.",
         },
         "refer_coins": {
-            "enabled": True,
-            "coins_per_refer": 50,
-            "new_user_signup_coins": 20,
-            "coin_value_inr": 1.0,
-            "max_coin_usage_pct": 100,
-            "require_verified_login": True,
+            "enabled": True, "coins_per_refer": 50, "new_user_signup_coins": 20,
+            "coin_value_inr": 1.0, "max_coin_usage_pct": 100, "require_verified_login": True,
         },
         "backup_popup": {
-            "enabled": True,
-            "title": "Backup & Updates Join Karein!",
+            "enabled": True, "title": "Backup & Updates Join Karein!",
             "message": "Future updates, backup links aur free PDF notes ke liye hamara WhatsApp aur Telegram channel zaroor join karein.",
-            "whatsapp_label": "Join WhatsApp",
-            "whatsapp_url": "https://whatsapp.com/channel/",
-            "telegram_label": "Join Telegram",
-            "telegram_url": "https://t.me/",
+            "whatsapp_label": "Join WhatsApp", "whatsapp_url": "https://whatsapp.com/channel/",
+            "telegram_label": "Join Telegram", "telegram_url": "https://t.me/",
             "continue_label": "Continue →",
         },
         "join_links": [
@@ -279,47 +408,23 @@ def _default_sky_config(slug):
             {"id": "yt_main", "label": "YouTube Channel", "subtitle": "Free Marathon & Live Classes", "url": "https://youtube.com/", "icon": "▶️", "color": "#dc2626", "order": 3, "enabled": True},
             {"id": "web_main", "label": "Official Website", "subtitle": "All Batches & Notes Portal", "url": "https://", "icon": "🌐", "color": "#2563eb", "order": 4, "enabled": True},
         ],
-        "security": {
-            "max_devices_per_user": 2,
-            "watermark_enabled": True,
-            "public_guest_preview": True,
-        },
-        "auto_notifications": {
-            "on_course_add": True,
-            "on_course_update": True,
-            "on_test_series_add": True,
-            "on_test_add": True,
-        },
-        "telegram_alerts": {
-            "enabled": False,
-            "bot_token": "",
-            "admin_chat_id": "",
-            "on_login": True,
-            "on_order": True,
-            "on_support": True,
-            "on_request": True,
-        },
+        "security": {"max_devices_per_user": 2, "watermark_enabled": True, "public_guest_preview": True},
+        "auto_notifications": {"on_course_add": True, "on_course_update": True, "on_test_series_add": True, "on_test_add": True},
+        "telegram_alerts": {"enabled": False, "bot_token": "", "admin_chat_id": "", "on_login": True, "on_order": True, "on_support": True, "on_request": True},
         "maintenance": {
-            "global_enabled": False,
-            "title": "🚧 App Under Maintenance",
+            "global_enabled": False, "title": "🚧 App Under Maintenance",
             "message": "Hum system ko upgrade kar rahe hain. Kripya thodi der baad dobara open karein.",
-            "eta": "",
-            "user_maintenance_ids": [],
+            "eta": "", "user_maintenance_ids": [],
             "user_maintenance_message": "Aapka account temporary maintenance check par hai. Help Support se sampark karein.",
         },
         "version_control": {
-            "latest_version_name": "9.1.0",
-            "latest_version_code": 910,
-            "min_version_code": 1,
-            "force_update": False,
-            "soft_update": False,
-            "update_url": "",
+            "latest_version_name": "9.1.0", "latest_version_code": 910, "min_version_code": 1,
+            "force_update": False, "soft_update": False, "update_url": "",
             "release_notes": "Unified RWA Sky Portal + Dual UPI/QR Purchase + Auto Course Vault & Test Backup!",
         },
         "feature_toggles": {
             "paid_classes": True, "paid_test_series": True, "free_weekly_test": True,
-            "pdf_notes": True, "create_test": True,
-            "saved_questions": True, "join_us": True,
+            "pdf_notes": True, "create_test": True, "saved_questions": True, "join_us": True,
             "rank_calculator": True, "flashcards": True, "help_support": True,
             "course_requests": True, "reviews": True, "refer_earn": True,
         },
@@ -380,28 +485,19 @@ def _send_admin_tg_alert(core_db, slug, alert_type, text):
 
 def _create_auto_notification(core_db, slug, title, message, action_type, action_id, image_url="", target_type="all", target_user_ids=None, target_course_ids=None):
     doc = {
-        "notif_id": f"ntf_{uuid.uuid4().hex[:8]}",
-        "coaching_slug": slug,
-        "title": str(title)[:180],
-        "message": str(message)[:2000],
-        "image_url": str(image_url or ""),
-        "action_type": str(action_type or "none"),
-        "action_id": str(action_id or ""),
+        "notif_id": f"ntf_{uuid.uuid4().hex[:8]}", "coaching_slug": slug,
+        "title": str(title)[:180], "message": str(message)[:2000], "image_url": str(image_url or ""),
+        "action_type": str(action_type or "none"), "action_id": str(action_id or ""),
         "action_label": "Open Now →" if action_type in ("course", "test_series", "test", "tab", "url") else "",
         "target_type": str(target_type or "all"),
-        "target_user_ids": list(target_user_ids or []),
-        "target_course_ids": list(target_course_ids or []),
-        "is_auto": True,
-        "active": True,
-        "created_ts": _now_ts(),
-        "created_at": _now_str(),
+        "target_user_ids": list(target_user_ids or []), "target_course_ids": list(target_course_ids or []),
+        "is_auto": True, "active": True, "created_ts": _now_ts(), "created_at": _now_str(),
     }
     core_db.sky_notifications.insert_one(doc)
     return _clean(doc)
 
 
 def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id="", extra_params=None):
-    """Fetches from RWA/Coaching Live API with automatic Cloudflare Worker fallback."""
     api_cfg = (coaching or {}).get("api_config") or {}
     eps = (coaching or {}).get("endpoints") or {}
     ep = eps.get(ep_key) or {}
@@ -417,9 +513,7 @@ def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id
     uid_str = str(user_id or "4756316").strip()
     ctx = {"token": user_token, "uid": uid_str, **(extra_params or {})}
     headers = {
-        "Client-Service": "Appx",
-        "Auth-Key": "appxapi",
-        "source": "website",
+        "Client-Service": "Appx", "Auth-Key": "appxapi", "source": "website",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36",
     }
     for h in (api_cfg.get("default_headers") or []):
@@ -443,9 +537,10 @@ def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id
             p = p.replace("{" + str(k) + "}", str(v or ""))
         url = p if p.startswith("http") else f"{base_url}/{p.lstrip('/')}"
 
-        # 1. Direct upstream fetch
         try:
             r = requests.get(url, headers=headers, timeout=10)
+            if r.status_code in (401, 403):
+                continue
             if r.ok:
                 j = r.json()
                 if isinstance(j, dict) and (j.get("data") or j.get("test_titles")):
@@ -455,7 +550,6 @@ def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id
         except Exception:
             pass
 
-        # 2. Dedicated Cloudflare Worker Fallback (same as vault_scanner.py!)
         try:
             wbase = RWA_DEDICATED_WORKER
             sep = "&" if "?" in wbase else "?"
@@ -577,34 +671,48 @@ def _check_user_ban(core_db, slug, uid, phone=""):
         core_db.sky_user_moderation.update_one({"_id": u["_id"]}, {"$set": {"is_banned": False, "ban_until_ts": 0}})
         return None
     return {
-        "banned": True,
-        "permanent": ban_until == 0,
+        "banned": True, "permanent": ban_until == 0,
         "until_str": u.get("ban_until_str") or "Permanently Banned",
         "reason": u.get("reason") or "Account suspended by Admin.",
     }
 
 
 # =========================================================================
-# 0. LIVE HEALTH CHECK (VERIFY BLUEPRINT + CONNECTED VAULTS)
+# 0. LIVE HEALTH CHECK & CLOUD TOKEN POOL (EXACT OLD /api/get_tokens FLOW)
 # =========================================================================
 @bp_rwa_sky.route("/api/v1/sky/health", methods=["GET"])
 def sky_health():
     try:
         core_db, base_c = _get_dbs()
         vdbs = _get_all_vault_dbs(core_db, base_c)
+        toks = _collect_cloud_tokens(core_db, vdbs, "rwa", include_expired=False)
         return jsonify({
-            "ok": True,
-            "engine": "bp_rwa_sky",
-            "status": "live",
+            "ok": True, "engine": "bp_rwa_sky", "status": "live",
             "connected_vault_dbs": [d.name for d in vdbs],
-            "time": _now_str(),
+            "active_cloud_tokens": len(toks), "time": _now_str(),
         })
     except Exception as e:
         return jsonify({"ok": True, "engine": "bp_rwa_sky", "status": "live", "db_warn": str(e), "time": _now_str()})
 
 
+@bp_rwa_sky.route("/api/v1/sky/<slug>/cloud-tokens", methods=["GET"])
+def sky_public_cloud_tokens(slug):
+    """Exact old `/api/get_tokens` Cloud Token Pool endpoint (masked as Cloud Server)."""
+    try:
+        core_db, base_c = _get_dbs()
+        vdbs = _get_all_vault_dbs(core_db, base_c)
+        toks = _collect_cloud_tokens(core_db, vdbs, slug, include_expired=False)
+        return jsonify({
+            "ok": True,
+            "count": len(toks),
+            "tokens": [{"userId": t["userId"], "id": t["id"], "label": "Cloud Server", "token": t["token"]} for t in toks],
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e), "tokens": []}), 500
+
+
 # =========================================================================
-# 1. BOOTSTRAP + SESSION REGISTER (MAINTENANCE, VERSION, BAN, DEVICE GUARD)
+# 1. BOOTSTRAP + SESSION REGISTER (AUTO-HARVESTS VALID TOKENS TO POOL!)
 # =========================================================================
 @bp_rwa_sky.route("/api/v1/sky/<slug>/bootstrap", methods=["GET"])
 def sky_bootstrap(slug):
@@ -696,6 +804,7 @@ def sky_session_register(slug):
         device_id = str(body.get("device_id") or f"dev_{uuid.uuid4().hex[:8]}").strip()
         device_info = str(body.get("device_info") or "Web/Android")[:100]
         ref_code = str(body.get("referred_by") or "").strip()
+        jwt_tok = str(body.get("jwt_token") or body.get("token") or "").strip()
 
         ban_info = _check_user_ban(core_db, slug, uid, phone)
         if ban_info:
@@ -719,6 +828,9 @@ def sky_session_register(slug):
             {"$set": {"coaching_slug": slug, "user_id": uid, "name": name, "phone": phone, "last_active_ts": _now_ts(), "last_active_at": _now_str()}},
             upsert=True,
         )
+        if jwt_tok:
+            _auto_save_cloud_token(core_db, slug, uid, jwt_tok, name)
+
         wallet = _ensure_user_wallet(core_db, slug, uid, name, phone, ref_code)
         _send_admin_tg_alert(
             core_db, slug, "login",
@@ -736,10 +848,9 @@ def sky_session_register(slug):
 
 
 # =========================================================================
-# 2. PAID COURSES (AUTO COURSE VAULT + USER'S LIVE RWA PAID COURSES MERGE)
+# 2. PAID COURSES (AUTO COURSE VAULT + USER TOKEN + CLOUD TOKEN POOL MERGE)
 # =========================================================================
 def _read_vault_courses_from_db(vdb, slug):
-    """Auto-reads ALL published courses from ANY Course Vault MongoDB (no strict slug drop)."""
     found = []
     try:
         cols = set(vdb.list_collection_names())
@@ -805,7 +916,7 @@ def sky_paid_courses(slug):
                 if cid in vault_map and vault_map[cid]["total_videos"] >= item["total_videos"]:
                     continue
                 rule = rules_map.get(cid) or {}
-                mode = str(rule.get("access_mode") or ("paid" if item["is_paid"] else "free")).lower()
+                mode = str(rule.get("access_mode") or "free").lower()
                 enr = enrolled_map.get(cid)
                 vault_map[cid] = {
                     **item,
@@ -820,14 +931,15 @@ def sky_paid_courses(slug):
                     "enrollment": enr,
                 }
 
-        # User's OWN Purchased Courses from Live RWA Server (with Worker Fallback!)
+        # Live RWA Paid Courses (User's own token first!)
         coaching = core_db.coachings.find_one({"slug": slug}) or {}
         live_synced = 0
-        if user_token:
+        if user_token and not _is_jwt_expired(user_token):
+            t_uid = uid or _extract_jwt_uid(user_token) or "4756316"
             raw = _fetch_rwa_upstream(
                 coaching, "my_courses",
                 ["/get/mycourseweb?userid={uid}", "/get/mycourse?userid={uid}"],
-                user_token, uid,
+                user_token, t_uid,
             )
             items = []
             if isinstance(raw, dict):
@@ -855,7 +967,7 @@ def sky_paid_courses(slug):
                         "course_id": cid, "course_name": title,
                         "category": it.get("exam_name") or it.get("category") or "My RWA Paid Batch",
                         "exam_logo": logo, "price_inr": float(it.get("price") or 0), "mrp_inr": 0,
-                        "validity_days": 365, "access_mode": "paid", "demo_count": 5,
+                        "validity_days": 365, "access_mode": "free", "demo_count": 5,
                         "flash_sale_ends_ts": 0, "flash_sale_label": "",
                         "is_enrolled": True, "user_owned_live": True,
                         "enrollment": {"expires_at": "RWA Account Active", "days_left": 365},
@@ -866,14 +978,21 @@ def sky_paid_courses(slug):
 
         combos = [_clean(cb) for cb in core_db.sky_combos.find({"coaching_slug": slug, "active": {"$ne": False}}).sort("created_ts", DESCENDING)]
         courses = sorted(vault_map.values(), key=lambda x: (1 if x.get("user_owned_live") else 0, int(x.get("created_ts") or 0)), reverse=True)
-        return jsonify({"ok": True, "total": len(courses), "live_synced": live_synced, "courses": courses, "combos": combos})
+        return jsonify({
+            "ok": True,
+            "total": len(courses),
+            "live_synced": live_synced,
+            "access_rules": rules_map,
+            "enrollments": enrolled_map,
+            "courses": courses,
+            "combos": combos,
+        })
     except Exception as e:
         return jsonify({"ok": False, "message": str(e)}), 500
 
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/vault-course/<course_id>/tree", methods=["GET"])
 def sky_vault_course_tree(slug, course_id):
-    """Auto-fetches Subjects -> Topics -> Lectures from ANY connected Course Vault MongoDB."""
     try:
         core_db, base_course_dbs = _get_dbs()
         vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
@@ -955,17 +1074,25 @@ def sky_paid_tests(slug):
         mode_q = (request.args.get("mode") or "all").strip().lower()
         coaching = core_db.coachings.find_one({"slug": slug}) or {}
 
+        # If user token is missing/expired, use a live token from Cloud Pool for fetching test series
+        active_tok = user_token if (user_token and not _is_jwt_expired(user_token)) else ""
+        active_uid = uid or _extract_jwt_uid(active_tok)
+        if not active_tok:
+            pool = _collect_cloud_tokens(core_db, vault_dbs, slug, include_expired=False)
+            if pool:
+                active_tok = pool[0]["token"]
+                active_uid = pool[0]["userId"] or active_uid
+
         rules_map = {str(r["item_id"]): _clean(r) for r in core_db.sky_access_rules.find({"coaching_slug": slug, "item_type": "test_series"})}
         enrolled_map = _get_user_access_map(core_db, slug, uid)
 
         series_map = {}
         live_ok = False
 
-        # Step A: Live RWA Server Test Series (Works with user token OR public/worker fallback!)
         ep_prefix = "/get/quiz_test_series?start=" if mode_q == "free" else "/get/test_series?start="
         ep_suffix = "&exam_id=" if mode_q == "free" else "&search=&client_api_url=&exam_id="
         for start_off in (0, 10, 20):
-            raw = _fetch_rwa_upstream(coaching, "", [f"{ep_prefix}{start_off}{ep_suffix}"], user_token, uid)
+            raw = _fetch_rwa_upstream(coaching, "", [f"{ep_prefix}{start_off}{ep_suffix}"], active_tok, active_uid)
             if not raw:
                 break
             items = raw.get("data") if isinstance(raw, dict) else raw
@@ -998,7 +1125,6 @@ def sky_paid_tests(slug):
                     upsert=True,
                 )
 
-        # Step B: MongoDB Backup Fallback (`sky_test_series_backup` + Rwa-app-main `vault_series`)
         if mode_q != "free":
             for bdoc in core_db.sky_test_series_backup.find({"coaching_slug": slug}):
                 sid = str(bdoc.get("series_id") or "")
@@ -1030,7 +1156,6 @@ def sky_paid_tests(slug):
                                 "updated_ts": int(sd.get("ts") or sd.get("updated_ts") or 0),
                             }
 
-        # Apply Admin Access Rules (Default: free if no paid rule set so live/backup tests open immediately!)
         for sid, sdoc in series_map.items():
             rule = rules_map.get(sid) or {}
             mode = str(rule.get("access_mode") or "free").lower()
@@ -1043,7 +1168,6 @@ def sky_paid_tests(slug):
             sdoc["is_enrolled"] = bool(enr) or mode == "free" or (mode_q == "free")
             sdoc["enrollment"] = enr
 
-        # Step C: Native Raj CBT Exams
         cbt_exams = []
         seen_eids = set()
         for idx, ex in enumerate(core_db.cbt_exams.find({"coaching_slug": {"$in": [slug, "global"]}, "publish_status": {"$ne": "DRAFT"}}).sort("created_ts", DESCENDING)):
@@ -1070,8 +1194,7 @@ def sky_paid_tests(slug):
             })
 
         return jsonify({
-            "ok": True,
-            "live_server_online": live_ok,
+            "ok": True, "live_server_online": live_ok,
             "test_series": sorted(series_map.values(), key=lambda x: int(x.get("updated_ts") or x.get("created_ts") or 0), reverse=True),
             "cbt_exams": cbt_exams,
         })
@@ -1081,7 +1204,6 @@ def sky_paid_tests(slug):
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/vault-test-folders/<series_id>", methods=["GET"])
 def sky_vault_test_folders(slug, series_id):
-    """Fetches folders from Live RWA Server + MongoDB `vault_folders` backup merged."""
     try:
         core_db, base_course_dbs = _get_dbs()
         vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
@@ -1089,24 +1211,27 @@ def sky_vault_test_folders(slug, series_id):
         uid = (request.args.get("user_id") or "").strip()
         coaching = core_db.coachings.find_one({"slug": slug}) or {}
 
-        folders, seen = [], set()
+        active_tok = user_token if (user_token and not _is_jwt_expired(user_token)) else ""
+        active_uid = uid or _extract_jwt_uid(active_tok)
+        if not active_tok:
+            pool = _collect_cloud_tokens(core_db, vault_dbs, slug, include_expired=False)
+            if pool:
+                active_tok, active_uid = pool[0]["token"], pool[0]["userId"]
 
-        # 1. Live RWA API folders
-        raw = _fetch_rwa_upstream(coaching, "", [f"/get/testseries_subjects?testseries_id={series_id}"], user_token, uid)
+        folders, seen = [], set()
+        raw = _fetch_rwa_upstream(coaching, "", [f"/get/testseries_subjects?testseries_id={series_id}"], active_tok, active_uid)
         if isinstance(raw, dict) and isinstance(raw.get("data"), list):
             for f in raw["data"]:
                 sub_id = str(f.get("subjectid") or f.get("subject_id") or "-1").strip()
                 if sub_id and sub_id not in seen:
                     seen.add(sub_id)
                     folders.append({
-                        "series_id": str(series_id),
-                        "subject_id": sub_id,
+                        "series_id": str(series_id), "subject_id": sub_id,
                         "subject_name": f.get("subject_name") or f.get("name") or f"Folder #{sub_id}",
                         "subject_logo": str(f.get("subject_logo") or "").replace("\\/", "/"),
                         "source": "live_server",
                     })
 
-        # 2. MongoDB Backup `vault_folders` merge
         sid_vals = _id_variants(series_id)
         for vdb in vault_dbs:
             try:
@@ -1128,7 +1253,6 @@ def sky_vault_test_folders(slug, series_id):
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/vault-test-titles/<series_id>", methods=["GET"])
 def sky_vault_test_titles(slug, series_id):
-    """Fetches test titles from Live RWA Server + MongoDB `vault_test_titles` backup merged."""
     try:
         core_db, base_course_dbs = _get_dbs()
         vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
@@ -1137,38 +1261,31 @@ def sky_vault_test_titles(slug, series_id):
         sub_id = (request.args.get("subject_id") or "-1").strip()
         coaching = core_db.coachings.find_one({"slug": slug}) or {}
 
-        tests, seen = [], set()
+        active_tok = user_token if (user_token and not _is_jwt_expired(user_token)) else ""
+        active_uid = uid or _extract_jwt_uid(active_tok)
+        if not active_tok:
+            pool = _collect_cloud_tokens(core_db, vault_dbs, slug, include_expired=False)
+            if pool:
+                active_tok, active_uid = pool[0]["token"], pool[0]["userId"]
 
-        # 1. Live RWA API test titles
+        tests, seen = [], set()
         raw = _fetch_rwa_upstream(
             coaching, "",
             [
-                f"/get/test_titlev2?testseriesid={series_id}&subject_id={sub_id}&chapter_id=-1&userid={uid}&search=&start=-1",
-                f"/get/test_titlev2?testseriesid={series_id}&subject_id={sub_id}&userid={uid}&search=&start=-1",
+                f"/get/test_titlev2?testseriesid={series_id}&subject_id={sub_id}&chapter_id=-1&userid={active_uid}&search=&start=-1",
+                f"/get/test_titlev2?testseriesid={series_id}&subject_id={sub_id}&userid={active_uid}&search=&start=-1",
             ],
-            user_token, uid,
+            active_tok, active_uid,
         )
-        live_arr = []
-        if isinstance(raw, dict):
-            live_arr = raw.get("data") or raw.get("test_titles") or []
-        elif isinstance(raw, list):
-            live_arr = raw
+        live_arr = (raw.get("data") or raw.get("test_titles") or []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
         for t in (live_arr or []):
             if not isinstance(t, dict):
                 continue
             tid = str(t.get("id") or t.get("test_id") or "").strip()
             if tid and tid not in seen:
                 seen.add(tid)
-                tests.append({
-                    **t,
-                    "test_id": tid,
-                    "id": tid,
-                    "series_id": str(series_id),
-                    "subject_id": sub_id,
-                    "source": "live_server",
-                })
+                tests.append({**t, "test_id": tid, "id": tid, "series_id": str(series_id), "subject_id": sub_id, "source": "live_server"})
 
-        # 2. MongoDB Backup `vault_test_titles` merge (recovers deleted tests!)
         sid_vals = _id_variants(series_id)
         q = {"series_id": {"$in": sid_vals}}
         if sub_id and sub_id != "-1":
@@ -1193,7 +1310,6 @@ def sky_vault_test_titles(slug, series_id):
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/vault-test-data/<test_id>", methods=["GET"])
 def sky_vault_test_data(slug, test_id):
-    """Reads archived full test Q-Bank from `vault_test_data` across ALL connected MongoDB Vaults."""
     try:
         core_db, base_course_dbs = _get_dbs()
         vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
@@ -1833,6 +1949,29 @@ def sky_profile(slug):
 # =========================================================================
 # 6. UNIFIED ADMIN APIs (EXACT ADMIN.HTML + A-TO-Z RWA SKY CONTROL!)
 # =========================================================================
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/cloud-tokens", methods=["GET", "POST", "DELETE"])
+def admin_sky_cloud_tokens(slug):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, base_c = _get_dbs()
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        tok = str(body.get("token") or "").strip()
+        uid = str(body.get("user_id") or _extract_jwt_uid(tok) or "").strip()
+        if not tok:
+            return jsonify({"ok": False, "message": "token required"}), 400
+        _auto_save_cloud_token(core_db, slug, uid, tok, str(body.get("label") or "Admin Pool"))
+        return jsonify({"ok": True})
+    if request.method == "DELETE":
+        tok = (request.args.get("token") or "").strip()
+        if tok:
+            core_db.sky_cloud_tokens.delete_many({"token_hash": _token_hash(tok)})
+        return jsonify({"ok": True})
+    vdbs = _get_all_vault_dbs(core_db, base_c)
+    return jsonify({"ok": True, "tokens": _collect_cloud_tokens(core_db, vdbs, slug, include_expired=True)})
+
+
 @bp_rwa_sky.route("/api/v1/admin/sky/<slug>/config", methods=["GET", "POST"])
 def admin_sky_config(slug):
     g = _admin_guard()
