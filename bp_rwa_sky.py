@@ -1,0 +1,2033 @@
+# =========================================================================
+# RAJ PROJECT — FINAL UNIFIED RWA SKY BACKEND | FILE 1/4: bp_rwa_sky.py
+# Zero Old-Code Modification — Standalone Blueprint Engine
+# Deeply Integrated With:
+#  - Exact index(14) + Admin.html Purchase System (Dual UPI 1/2 Rotate,
+#    Custom/Auto QR, %/₹ Coupons, 12-Digit UTR Guard, XXXX Activation Codes,
+#    Revenue + Manual Minus, Ban 2H/5H/8H/Perm + Manual Unlock/Lock)
+#  - Exact Rwa-app-main Backup Schema (rwa_content_vault_db: vault_series,
+#    vault_folders, vault_test_titles, vault_test_data) Auto-Fallback!
+#  - Multi-MongoDB Course Vault Auto-Fetch + Live Server Paid Course Merge
+#  - All RWA Sky A-to-Z Admin Controls: Paid/Free/N-Demo, Refer Coins,
+#    3-State Video Status, Course & Test Progress, 2-Way Support & Required
+#    Desk, Reviews, Bookmarks/Mistakes, Dynamic Join Us, Backup Popup,
+#    Newest-First Banners, Auto Deep-Link Notifications, Maintenance & Version
+# =========================================================================
+
+import os
+import random
+import string
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import certifi
+import requests
+from flask import Blueprint, jsonify, request
+from pymongo import DESCENDING, MongoClient
+
+bp_rwa_sky = Blueprint("bp_rwa_sky", __name__)
+
+IST = timezone(timedelta(hours=5, minutes=30))
+_DB_CACHE = {"core": None, "courses": None, "extra_clients": {}}
+
+
+# =========================================================================
+# CORE HELPERS (TIME, MULTI-MONGODB AUTO-CONNECTOR & ADMIN GUARD)
+# =========================================================================
+def _now_ist():
+    return datetime.now(IST)
+
+
+def _now_ts():
+    return int(time.time())
+
+
+def _now_str():
+    return _now_ist().strftime("%d-%m-%Y • %I:%M %p")
+
+
+def _today_str():
+    return _now_ist().strftime("%Y-%m-%d")
+
+
+def _clean(doc):
+    if not isinstance(doc, dict):
+        return doc
+    d = dict(doc)
+    d.pop("_id", None)
+    return d
+
+
+def _get_dbs():
+    if _DB_CACHE["core"] is not None:
+        return _DB_CACHE["core"], _DB_CACHE["courses"]
+
+    try:
+        import raj_db  # type: ignore
+        core_db = getattr(raj_db, "get_core_db", lambda: None)()
+        if core_db is not None:
+            c_dbs = getattr(raj_db, "get_all_course_dbs", lambda: [core_db])() or [core_db]
+            _DB_CACHE["core"] = core_db
+            _DB_CACHE["courses"] = c_dbs
+            return core_db, c_dbs
+    except Exception:
+        pass
+
+    uri = (os.environ.get("MONGO_URI") or os.environ.get("MONGO_URI_1") or "").strip()
+    if not uri:
+        raise RuntimeError("MONGO_URI environment variable is missing")
+    cli = MongoClient(uri, tls=True, tlsCAFile=certifi.where(), retryWrites=True, serverSelectionTimeoutMS=10000)
+    core_name = os.environ.get("CORE_DB_NAME", "raj_core_os_db")
+    course_name = os.environ.get("COURSE_DB_NAME", "raj_course_vault_db")
+    _DB_CACHE["core"] = cli[core_name]
+    _DB_CACHE["courses"] = [cli[course_name]]
+    return _DB_CACHE["core"], _DB_CACHE["courses"]
+
+
+def _collect_env_extra_uris():
+    uris = []
+    for k, v in os.environ.items():
+        ku = k.upper()
+        if any(ku.startswith(p) for p in ("CONTENT_MONGO_URI", "VAULT_MONGO_URI", "COURSE_MONGO_URI", "EXTRA_VAULT_MONGO_URIS")):
+            for part in str(v or "").replace("\n", ",").split(","):
+                u = part.strip().strip('"').strip("'")
+                if u.startswith("mongodb"):
+                    uris.append(u)
+    return uris
+
+
+def _get_all_vault_dbs(core_db, base_course_dbs):
+    """Auto-connects base shards + env URIs + Admin Multi-MongoDB URLs across Course & Test Vault DB names."""
+    dbs = list(base_course_dbs or [])
+    if core_db is not None:
+        dbs.append(core_db)
+
+    extra_urls = _collect_env_extra_uris()
+    try:
+        cfg_doc = core_db.sky_mongo_urls.find_one({"_id": "mongo_pool"}) or {}
+        for item in (cfg_doc.get("urls") or []):
+            u = item.get("url") if isinstance(item, dict) else str(item)
+            if u and u.strip().startswith("mongodb"):
+                extra_urls.append(u.strip())
+    except Exception:
+        pass
+
+    # Candidate DB names from Raj OS + Rwa-app-main + Database-main
+    candidate_db_names = (
+        os.environ.get("CONTENT_DB_NAME", "rwa_content_vault_db"),
+        os.environ.get("DB_NAME", "rwa_sky_pro_db"),
+        "raj_course_vault_db",
+        "course_vault_db",
+        "rwa_course_vault_db",
+        "rwa_vault_db",
+        "rwa_database",
+        "test",
+    )
+
+    seen_uris = set()
+    seen_db_ids = set()
+    final_dbs = []
+
+    def _add_db_obj(db_obj):
+        if db_obj is None:
+            return
+        sig = f"{id(db_obj.client)}:{db_obj.name}"
+        if sig not in seen_db_ids:
+            seen_db_ids.add(sig)
+            final_dbs.append(db_obj)
+
+    for d in dbs:
+        _add_db_obj(d)
+        # Also inspect sibling vault DBs on same cluster client
+        for cname in candidate_db_names:
+            try:
+                sib = d.client[cname]
+                if sib.name != d.name:
+                    _add_db_obj(sib)
+            except Exception:
+                pass
+
+    for u in extra_urls:
+        if u in seen_uris:
+            continue
+        seen_uris.add(u)
+        try:
+            if u not in _DB_CACHE["extra_clients"]:
+                _DB_CACHE["extra_clients"][u] = MongoClient(
+                    u, tls=True, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=6000
+                )
+            cli = _DB_CACHE["extra_clients"][u]
+            try:
+                _add_db_obj(cli.get_default_database())
+            except Exception:
+                pass
+            for cname in candidate_db_names:
+                try:
+                    cand_db = cli[cname]
+                    if cand_db.list_collection_names():
+                        _add_db_obj(cand_db)
+                except Exception:
+                    continue
+        except Exception:
+            continue
+
+    return final_dbs
+
+
+def _is_admin():
+    master_keys = {
+        k.strip()
+        for k in (os.environ.get("ADMIN_MASTER_KEY") or "", os.environ.get("ADMIN_PANEL_KEY") or "")
+        if k.strip()
+    }
+    h_key = (
+        request.headers.get("X-Raj-Admin-Key")
+        or request.headers.get("X-Admin-Key")
+        or request.headers.get("X-Master-Key")
+        or ""
+    ).strip()
+    auth = (request.headers.get("Authorization") or "").strip()
+    bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else auth
+
+    if master_keys and (h_key in master_keys or bearer in master_keys):
+        return True
+    token = bearer or h_key or (request.headers.get("X-Raj-Session") or "").strip() or (request.headers.get("X-Admin-Token") or "").strip()
+    if token:
+        try:
+            core_db, _ = _get_dbs()
+            if core_db.admin_sessions.find_one({"token": token, "active": {"$ne": False}}):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _admin_guard():
+    if not _is_admin():
+        return jsonify({"ok": False, "message": "Admin authentication required"}), 401
+    return None
+
+
+def _default_sky_config(slug):
+    return {
+        "coaching_slug": slug,
+        "branding": {
+            "app_name": "RWA Sky Portal",
+            "logo_url": "",
+            "exam_categories": ["RWA SSC EXAMS", "UP POLICE", "RAILWAY EXAMS", "RAJASTHAN EXAMS", "DEFENCE"],
+            "apk_install_bar": {
+                "enabled": True,
+                "text": "Better speed & offline PDFs ke liye RWA Sky App install karein",
+                "btn_label": "Install App",
+                "apk_url": "",
+            },
+            "exam_countdown": {"enabled": True, "exam_name": "SSC GD 2027", "target_date": "2027-02-20"},
+        },
+        # Exact index(14).html + Admin.html Dual UPI Rotation + QR + Payment Instructions
+        "payment_config": {
+            "upi1": "",
+            "upi2": "",
+            "mode": "rotate",          # rotate | upi1 | upi2
+            "currentTurn": 1,          # toggles 1 <-> 2
+            "qrLink": "",              # optional direct QR URL; auto-generates QR if empty
+            "merchant_name": "RWA Sky Portal",
+            "instructions": "Click 'Pay Now with UPI App' or scan QR Code. Payment ke baad 12-Digit UTR / Reference Number niche enter karke Submit karein.",
+        },
+        "refer_coins": {
+            "enabled": True,
+            "coins_per_refer": 50,
+            "new_user_signup_coins": 20,
+            "coin_value_inr": 1.0,
+            "max_coin_usage_pct": 100,
+            "require_verified_login": True,
+        },
+        "backup_popup": {
+            "enabled": True,
+            "title": "Backup & Updates Join Karein!",
+            "message": "Future updates, backup links aur free PDF notes ke liye hamara WhatsApp aur Telegram channel zaroor join karein.",
+            "whatsapp_label": "Join WhatsApp",
+            "whatsapp_url": "https://whatsapp.com/channel/",
+            "telegram_label": "Join Telegram",
+            "telegram_url": "https://t.me/",
+            "continue_label": "Continue →",
+        },
+        "join_links": [
+            {"id": "tg_main", "label": "Telegram Channel", "subtitle": "Daily PDFs & Backup Alerts", "url": "https://t.me/", "icon": "✈️", "color": "#0284c7", "order": 1, "enabled": True},
+            {"id": "wa_main", "label": "WhatsApp Channel", "subtitle": "Instant Class & Vacancy Updates", "url": "https://whatsapp.com/channel/", "icon": "💬", "color": "#16a34a", "order": 2, "enabled": True},
+            {"id": "yt_main", "label": "YouTube Channel", "subtitle": "Free Marathon & Live Classes", "url": "https://youtube.com/", "icon": "▶️", "color": "#dc2626", "order": 3, "enabled": True},
+            {"id": "web_main", "label": "Official Website", "subtitle": "All Batches & Notes Portal", "url": "https://", "icon": "🌐", "color": "#2563eb", "order": 4, "enabled": True},
+        ],
+        "security": {
+            "max_devices_per_user": 2,
+            "watermark_enabled": True,
+            "public_guest_preview": True,
+        },
+        "auto_notifications": {
+            "on_course_add": True,
+            "on_course_update": True,
+            "on_test_series_add": True,
+            "on_test_add": True,
+        },
+        "telegram_alerts": {
+            "enabled": False,
+            "bot_token": "",
+            "admin_chat_id": "",
+            "on_login": True,
+            "on_order": True,
+            "on_support": True,
+            "on_request": True,
+        },
+        "maintenance": {
+            "global_enabled": False,
+            "title": "🚧 App Under Maintenance",
+            "message": "Hum system ko upgrade kar rahe hain. Kripya thodi der baad dobara open karein.",
+            "eta": "",
+            "user_maintenance_ids": [],
+            "user_maintenance_message": "Aapka account temporary maintenance check par hai. Help Support se sampark karein.",
+        },
+        "version_control": {
+            "latest_version_name": "9.1.0",
+            "latest_version_code": 910,
+            "min_version_code": 1,
+            "force_update": False,
+            "soft_update": False,
+            "update_url": "",
+            "release_notes": "Unified RWA Sky Portal + Dual UPI/QR Purchase + Auto Course Vault & Test Backup!",
+        },
+        "feature_toggles": {
+            "paid_classes": True, "paid_test_series": True, "free_weekly_test": True,
+            "books": True, "pdf_notes": True, "syllabus_pyq": True, "create_test": True,
+            "daily_quiz": True, "saved_questions": True, "new_vacancy": True, "join_us": True,
+            "rank_calculator": True, "flashcards": True, "help_support": True,
+            "course_requests": True, "reviews": True, "refer_earn": True,
+        },
+        "updated_at": _now_str(),
+    }
+
+
+def _get_sky_config(core_db, slug):
+    doc = core_db.sky_master_config.find_one({"coaching_slug": slug})
+    base = _default_sky_config(slug)
+    if not doc:
+        return base
+    out = dict(base)
+    for k in (
+        "branding", "payment_config", "refer_coins", "backup_popup",
+        "security", "auto_notifications", "telegram_alerts",
+        "maintenance", "version_control", "feature_toggles",
+    ):
+        if isinstance(doc.get(k), dict):
+            out[k] = {**base[k], **doc[k]}
+            if k == "branding":
+                for subk in ("apk_install_bar", "exam_countdown"):
+                    if isinstance(doc[k].get(subk), dict):
+                        out[k][subk] = {**base[k][subk], **doc[k][subk]}
+    if isinstance(doc.get("join_links"), list):
+        out["join_links"] = doc["join_links"]
+    out["updated_at"] = doc.get("updated_at") or base["updated_at"]
+    return out
+
+
+def _send_admin_tg_alert(core_db, slug, alert_type, text):
+    try:
+        cfg = _get_sky_config(core_db, slug)
+        tg = cfg.get("telegram_alerts") or {}
+        if not tg.get("enabled") or not tg.get(f"on_{alert_type}", True):
+            return
+        bot_tok = str(tg.get("bot_token") or os.environ.get("BOT_TOKEN") or "").strip()
+        chat_id = str(tg.get("admin_chat_id") or "").strip()
+        if not bot_tok or not chat_id:
+            sys_doc = core_db.system_settings.find_one({"_id": "master_config"}) or {}
+            chat_id = chat_id or str((sys_doc.get("telegram_core") or {}).get("admin_alert_chat_id") or "").strip()
+            if not bot_tok:
+                b = core_db.tg_bots.find_one({"active": {"$ne": False}})
+                if b:
+                    bot_tok = str(b.get("token") or "").strip()
+        if bot_tok and chat_id:
+            requests.post(
+                f"https://api.telegram.org/bot{bot_tok}/sendMessage",
+                json={"chat_id": chat_id, "text": text[:3900], "parse_mode": "HTML"},
+                timeout=6,
+            )
+    except Exception:
+        pass
+
+
+def _create_auto_notification(core_db, slug, title, message, action_type, action_id, image_url="", target_type="all", target_user_ids=None, target_course_ids=None):
+    doc = {
+        "notif_id": f"ntf_{uuid.uuid4().hex[:8]}",
+        "coaching_slug": slug,
+        "title": str(title)[:180],
+        "message": str(message)[:2000],
+        "image_url": str(image_url or ""),
+        "action_type": str(action_type or "none"),  # course | test_series | test | tab | url | none
+        "action_id": str(action_id or ""),
+        "action_label": "Open Now →" if action_type in ("course", "test_series", "test", "tab", "url") else "",
+        "target_type": str(target_type or "all"),
+        "target_user_ids": list(target_user_ids or []),
+        "target_course_ids": list(target_course_ids or []),
+        "is_auto": True,
+        "active": True,
+        "created_ts": _now_ts(),
+        "created_at": _now_str(),
+    }
+    core_db.sky_notifications.insert_one(doc)
+    return _clean(doc)
+
+
+def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id="", extra_params=None):
+    """Fetches from configured coaching API OR default rozgarapinew.teachx.in safely."""
+    api_cfg = (coaching or {}).get("api_config") or {}
+    eps = (coaching or {}).get("endpoints") or {}
+    ep = eps.get(ep_key) or {}
+    base_url = str(api_cfg.get("api_base_url") or os.environ.get("RWA_UPSTREAM_API_URL") or "https://rozgarapinew.teachx.in").strip().rstrip("/")
+
+    paths = []
+    if ep.get("path"):
+        paths.append(str(ep["path"]).strip())
+    for fp in (fallback_paths or []):
+        if fp not in paths:
+            paths.append(fp)
+
+    ctx = {"token": user_token, "uid": user_id or "4756316", **(extra_params or {})}
+    headers = {
+        "Client-Service": "Appx",
+        "Auth-Key": "appxapi",
+        "source": "website",
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36",
+    }
+    for h in (api_cfg.get("default_headers") or []):
+        if isinstance(h, dict) and h.get("enabled", True) and h.get("key"):
+            val = str(h.get("value") or "")
+            for k, v in ctx.items():
+                val = val.replace("{" + str(k) + "}", str(v or ""))
+            headers[str(h["key"]).strip()] = val
+    if user_token:
+        ak = str(api_cfg.get("auth_header_key") or "Authorization").strip()
+        ap = str(api_cfg.get("auth_header_prefix") or "")
+        headers[ak] = f"{ap}{user_token}" if (ap and not user_token.lower().startswith(ap.strip().lower())) else user_token
+    if user_id:
+        headers[str(api_cfg.get("uid_header_key") or "User-ID").strip()] = str(user_id)
+
+    for raw_p in paths:
+        p = raw_p
+        for k, v in ctx.items():
+            p = p.replace("{" + str(k) + "}", str(v or ""))
+        url = p if p.startswith("http") else f"{base_url}/{p.lstrip('/')}"
+        try:
+            r = requests.get(url, headers=headers, timeout=10)
+            if r.ok:
+                j = r.json()
+                if j:
+                    return j
+        except Exception:
+            continue
+    return None
+
+
+def _ensure_user_wallet(core_db, slug, user_id, name="", phone="", referred_by=""):
+    w = core_db.sky_wallets.find_one({"coaching_slug": slug, "user_id": user_id})
+    if w:
+        return _clean(w)
+    cfg = _get_sky_config(core_db, slug)
+    rc = cfg.get("refer_coins") or {}
+    my_code = f"RWA{uuid.uuid4().hex[:6].upper()}"
+    signup_coins = int(rc.get("new_user_signup_coins") or 0) if rc.get("enabled", True) else 0
+    wdoc = {
+        "coaching_slug": slug, "user_id": user_id, "user_name": name or "Student", "phone": phone or "",
+        "refer_code": my_code, "referred_by_code": "", "coins": signup_coins,
+        "total_earned": signup_coins, "total_spent": 0, "referrals_count": 0,
+        "created_ts": _now_ts(), "created_at": _now_str(),
+    }
+    core_db.sky_wallets.insert_one(wdoc)
+    if signup_coins > 0:
+        core_db.sky_coin_txns.insert_one({
+            "txn_id": f"ctx_{uuid.uuid4().hex[:8]}", "coaching_slug": slug, "user_id": user_id,
+            "type": "credit", "amount": signup_coins, "reason": "Welcome Signup Coins",
+            "created_ts": _now_ts(), "created_at": _now_str(),
+        })
+
+    ref_code = str(referred_by or "").strip().upper()
+    if ref_code and rc.get("enabled", True) and ref_code != my_code:
+        referrer = core_db.sky_wallets.find_one({"coaching_slug": slug, "refer_code": ref_code})
+        if referrer and referrer.get("user_id") != user_id:
+            reward = max(0, int(rc.get("coins_per_refer") or 50))
+            if reward > 0:
+                core_db.sky_wallets.update_one(
+                    {"coaching_slug": slug, "user_id": referrer["user_id"]},
+                    {"$inc": {"coins": reward, "total_earned": reward, "referrals_count": 1}},
+                )
+                core_db.sky_wallets.update_one({"coaching_slug": slug, "user_id": user_id}, {"$set": {"referred_by_code": ref_code}})
+                core_db.sky_coin_txns.insert_one({
+                    "txn_id": f"ctx_{uuid.uuid4().hex[:8]}", "coaching_slug": slug, "user_id": referrer["user_id"],
+                    "type": "credit", "amount": reward, "reason": f"Referral Reward ({name or user_id} joined)",
+                    "created_ts": _now_ts(), "created_at": _now_str(),
+                })
+                _create_auto_notification(
+                    core_db, slug, f"🪙 +{reward} Referral Coins Credited!",
+                    f"Aapke dost {name or user_id} ne join kiya. {reward} Coins aapke wallet mein jud gaye hain!",
+                    "tab", "refer", target_type="users", target_user_ids=[referrer["user_id"]],
+                )
+    return _clean(wdoc)
+
+
+def _get_user_access_map(core_db, slug, uid):
+    if not uid:
+        return {}
+    now = _now_ts()
+    out = {}
+    for e in core_db.sky_enrollments.find({"coaching_slug": slug, "user_id": uid, "active": {"$ne": False}}):
+        exp = int(e.get("expires_ts") or 0)
+        if exp == 0 or exp >= now:
+            iid = str(e.get("item_id") or "")
+            if iid:
+                out[iid] = {
+                    "item_type": e.get("item_type"),
+                    "item_title": e.get("item_title") or iid,
+                    "expires_ts": exp,
+                    "expires_at": e.get("expires_at") or "Lifetime",
+                    "days_left": max(0, int((exp - now) / 86400)) if exp > 0 else 9999,
+                }
+    return out
+
+
+def _grant_enrollment(core_db, slug, uid, item_type, item_id, item_title, validity_days):
+    now = _now_ts()
+    exp_ts = (now + validity_days * 86400) if validity_days > 0 else 0
+    exp_str = datetime.fromtimestamp(exp_ts, IST).strftime("%d-%m-%Y") if exp_ts > 0 else "Lifetime"
+    if item_type == "combo":
+        cb = core_db.sky_combos.find_one({"coaching_slug": slug, "combo_id": item_id}) or {}
+        for cid in (cb.get("course_ids") or []):
+            _grant_enrollment(core_db, slug, uid, "course", str(cid), item_title, validity_days)
+        for sid in (cb.get("test_series_ids") or []):
+            _grant_enrollment(core_db, slug, uid, "test_series", str(sid), item_title, validity_days)
+    core_db.sky_enrollments.update_one(
+        {"coaching_slug": slug, "user_id": uid, "item_type": item_type, "item_id": str(item_id)},
+        {"$set": {
+            "coaching_slug": slug, "user_id": uid, "item_type": item_type, "item_id": str(item_id),
+            "item_title": item_title, "active": True, "validity_days": validity_days,
+            "expires_ts": exp_ts, "expires_at": exp_str, "updated_at": _now_str(),
+        }},
+        upsert=True,
+    )
+
+
+def _check_user_ban(core_db, slug, uid, phone=""):
+    q_ids = [x for x in (uid, phone) if x]
+    if not q_ids:
+        return None
+    u = core_db.sky_user_moderation.find_one({"coaching_slug": slug, "user_id": {"$in": q_ids}, "is_banned": True})
+    if not u:
+        return None
+    ban_until = int(u.get("ban_until_ts") or 0)
+    if ban_until > 0 and ban_until <= _now_ts():
+        core_db.sky_user_moderation.update_one({"_id": u["_id"]}, {"$set": {"is_banned": False, "ban_until_ts": 0}})
+        return None
+    return {
+        "banned": True,
+        "permanent": ban_until == 0,
+        "until_str": u.get("ban_until_str") or "Permanently Banned",
+        "reason": u.get("reason") or "Account suspended by Admin.",
+    }
+
+
+# =========================================================================
+# 1. BOOTSTRAP + SESSION REGISTER (MAINTENANCE, VERSION, BAN, DEVICE GUARD)
+# =========================================================================
+@bp_rwa_sky.route("/api/v1/sky/<slug>/bootstrap", methods=["GET"])
+def sky_bootstrap(slug):
+    try:
+        core_db, _ = _get_dbs()
+        uid = (request.args.get("user_id") or "").strip()
+        phone = (request.args.get("phone") or "").strip()
+        device_id = (request.args.get("device_id") or "").strip()
+        cur_ver = int(request.args.get("version_code") or 910)
+
+        cfg = _get_sky_config(core_db, slug)
+        maint = cfg["maintenance"]
+        ver = cfg["version_control"]
+        sec = cfg["security"]
+
+        ban_info = _check_user_ban(core_db, slug, uid, phone)
+
+        device_kicked = False
+        if uid:
+            core_db.sky_user_activity.update_one(
+                {"coaching_slug": slug, "user_id": uid},
+                {"$set": {"last_active_ts": _now_ts(), "last_active_at": _now_str(), "phone": phone}},
+                upsert=True,
+            )
+            if device_id:
+                max_dev = max(1, int(sec.get("max_devices_per_user") or 2))
+                act = core_db.sky_user_sessions.find_one({"coaching_slug": slug, "user_id": uid})
+                if act:
+                    devs = [d for d in (act.get("devices") or []) if d.get("device_id")]
+                    if devs and all(d["device_id"] != device_id for d in devs) and len(devs) >= max_dev:
+                        device_kicked = True
+
+        u_maint_ids = {str(x).strip() for x in (maint.get("user_maintenance_ids") or []) if str(x).strip()}
+        is_u_maint = bool((uid and uid in u_maint_ids) or (phone and phone in u_maint_ids))
+        maint_active = bool(maint.get("global_enabled")) or is_u_maint
+        maint_msg = maint.get("user_maintenance_message") if (is_u_maint and not maint.get("global_enabled")) else maint.get("message")
+
+        latest_c = int(ver.get("latest_version_code") or 910)
+        min_c = int(ver.get("min_version_code") or 1)
+        need_force = bool(ver.get("force_update")) or (cur_ver < min_c)
+        need_soft = (not need_force) and (bool(ver.get("soft_update")) or (cur_ver < latest_c))
+
+        join_links = sorted([x for x in (cfg.get("join_links") or []) if x.get("enabled", True)], key=lambda x: int(x.get("order", 99)))
+        notif_count = core_db.sky_notifications.count_documents({"coaching_slug": {"$in": [slug, "global"]}, "active": {"$ne": False}})
+
+        return jsonify({
+            "ok": True,
+            "coaching_slug": slug,
+            "branding": cfg["branding"],
+            "feature_toggles": cfg["feature_toggles"],
+            "backup_popup": cfg["backup_popup"],
+            "join_links": join_links,
+            "payment_config": cfg["payment_config"],
+            "refer_coins": cfg["refer_coins"],
+            "security": sec,
+            "ban_info": ban_info,
+            "device_kicked": device_kicked,
+            "maintenance": {
+                "active": maint_active,
+                "scope": "user" if is_u_maint else "global",
+                "title": maint.get("title") or "🚧 Maintenance Mode",
+                "message": maint_msg or "System upgrade chal raha hai.",
+                "eta": maint.get("eta") or "",
+            },
+            "version": {
+                "latest_version_name": ver.get("latest_version_name", "9.1.0"),
+                "latest_version_code": latest_c,
+                "force_update": need_force,
+                "soft_update": need_soft,
+                "update_url": ver.get("update_url", ""),
+                "release_notes": ver.get("release_notes", ""),
+            },
+            "notif_count": notif_count,
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/session-register", methods=["POST"])
+def sky_session_register(slug):
+    try:
+        core_db, _ = _get_dbs()
+        body = request.get_json(silent=True) or {}
+        uid = str(body.get("user_id") or "").strip()
+        if not uid:
+            return jsonify({"ok": False, "message": "user_id required"}), 400
+        name = str(body.get("name") or "Student").strip()
+        phone = str(body.get("phone") or "").strip()
+        device_id = str(body.get("device_id") or f"dev_{uuid.uuid4().hex[:8]}").strip()
+        device_info = str(body.get("device_info") or "Web/Android")[:100]
+        ref_code = str(body.get("referred_by") or "").strip()
+
+        ban_info = _check_user_ban(core_db, slug, uid, phone)
+        if ban_info:
+            return jsonify({"ok": False, "banned": True, "message": f"Account banned ({ban_info['until_str']})"}), 403
+
+        cfg = _get_sky_config(core_db, slug)
+        max_dev = max(1, int((cfg.get("security") or {}).get("max_devices_per_user") or 2))
+
+        sess = core_db.sky_user_sessions.find_one({"coaching_slug": slug, "user_id": uid}) or {}
+        devs = [d for d in (sess.get("devices") or []) if d.get("device_id") != device_id]
+        devs.append({"device_id": device_id, "info": device_info, "login_at": _now_str(), "ts": _now_ts()})
+        devs = devs[-max_dev:]
+
+        core_db.sky_user_sessions.update_one(
+            {"coaching_slug": slug, "user_id": uid},
+            {"$set": {"coaching_slug": slug, "user_id": uid, "name": name, "phone": phone, "devices": devs, "updated_at": _now_str()}},
+            upsert=True,
+        )
+        core_db.sky_user_activity.update_one(
+            {"coaching_slug": slug, "user_id": uid},
+            {"$set": {"coaching_slug": slug, "user_id": uid, "name": name, "phone": phone, "last_active_ts": _now_ts(), "last_active_at": _now_str()}},
+            upsert=True,
+        )
+        wallet = _ensure_user_wallet(core_db, slug, uid, name, phone, ref_code)
+        _send_admin_tg_alert(
+            core_db, slug, "login",
+            f"╭─── <b>👤 STUDENT LOGIN</b> ───╮\n"
+            f"│ 🏫 Portal: <code>{slug}</code>\n"
+            f"│ 👤 Name: <b>{name}</b>\n"
+            f"│ 📱 Phone/ID: <code>{phone or uid}</code>\n"
+            f"│ 💻 Device: {device_info}\n"
+            f"│ 🕒 Time: {_now_str()}\n"
+            f"╰────────────────────────╯",
+        )
+        return jsonify({"ok": True, "device_id": device_id, "active_devices": len(devs), "wallet": wallet})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+# =========================================================================
+# 2. PAID COURSES (MULTI-MONGODB COURSE VAULT + LIVE SERVER PAID MERGE)
+# =========================================================================
+def _read_vault_courses_from_db(vdb, slug):
+    found = []
+    try:
+        cols = set(vdb.list_collection_names())
+    except Exception:
+        return found
+
+    for col_name in ("courses", "vault_courses", "batches"):
+        if col_name not in cols:
+            continue
+        q = {"$or": [{"coaching_slug": slug}, {"coaching_slug": {"$exists": False}}]}
+        for c in vdb[col_name].find(q):
+            if str(c.get("publish_status") or "").upper() == "DRAFT":
+                continue
+            cid = str(c.get("course_id") or c.get("batch_id") or c.get("id") or "").strip()
+            if not cid:
+                continue
+            vid_count = 0
+            for lcol in ("lectures", "videos", "classes"):
+                if lcol in cols:
+                    try:
+                        vid_count = vdb[lcol].count_documents({"$or": [{"course_id": cid}, {"batch_id": cid}]})
+                        if vid_count > 0:
+                            break
+                    except Exception:
+                        pass
+            found.append({
+                "course_id": cid,
+                "course_name": c.get("course_name") or c.get("title") or c.get("name") or f"Batch #{cid}",
+                "category": c.get("category") or c.get("exam_name") or "Course Vault",
+                "exam_logo": str(c.get("exam_logo") or c.get("course_thumbnail") or c.get("thumbnail") or c.get("image") or "").replace("\\/", "/"),
+                "price_inr": float(c.get("price_inr") or c.get("price") or 0),
+                "is_paid": bool(c.get("is_paid", True)),
+                "total_videos": int(vid_count or c.get("total_videos") or 0),
+                "test_series_id": str(c.get("test_series_id") or ""),
+                "source": "vault_archiver",
+                "created_ts": int(c.get("created_ts") or c.get("ts") or 0),
+            })
+    return found
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/paid-courses", methods=["GET"])
+def sky_paid_courses(slug):
+    try:
+        core_db, base_course_dbs = _get_dbs()
+        vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
+        user_token = (request.headers.get("X-User-Token") or request.args.get("token") or "").strip()
+        uid = (request.args.get("user_id") or "").strip()
+
+        rules_map = {str(r["item_id"]): _clean(r) for r in core_db.sky_access_rules.find({"coaching_slug": slug, "item_type": "course"})}
+        enrolled_map = _get_user_access_map(core_db, slug, uid)
+
+        vault_map = {}
+        for vdb in vault_dbs:
+            for item in _read_vault_courses_from_db(vdb, slug):
+                cid = item["course_id"]
+                if cid in vault_map and vault_map[cid]["total_videos"] >= item["total_videos"]:
+                    continue
+                rule = rules_map.get(cid) or {}
+                mode = str(rule.get("access_mode") or ("paid" if item["is_paid"] else "free")).lower()
+                enr = enrolled_map.get(cid)
+                vault_map[cid] = {
+                    **item,
+                    "price_inr": float(rule.get("price_inr") if rule.get("price_inr") is not None else item["price_inr"]),
+                    "mrp_inr": float(rule.get("mrp_inr") or 0),
+                    "validity_days": int(rule.get("validity_days") or 365),
+                    "access_mode": mode,  # free | paid | demo
+                    "demo_count": int(rule.get("demo_count") or 5),
+                    "flash_sale_ends_ts": int(rule.get("flash_sale_ends_ts") or 0),
+                    "flash_sale_label": str(rule.get("flash_sale_label") or ""),
+                    "is_enrolled": bool(enr) or mode == "free",
+                    "enrollment": enr,
+                }
+
+        # Live Coaching Server Paid Courses (via user's own login token)
+        coaching = core_db.coachings.find_one({"slug": slug}) or {}
+        live_synced = 0
+        if user_token:
+            raw = _fetch_rwa_upstream(
+                coaching, "my_courses",
+                ["/get/mycourseweb?userid={uid}", "/get/mycourse?userid={uid}"],
+                user_token, uid,
+            )
+            items = []
+            if isinstance(raw, dict):
+                d = raw.get("data")
+                items = d if isinstance(d, list) else (d.get("courses") or d.get("my_courses") or d.get("list") or [] if isinstance(d, dict) else [])
+            elif isinstance(raw, list):
+                items = raw
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                cid = str(it.get("id") or it.get("course_id") or it.get("batch_id") or "").strip()
+                if not cid:
+                    continue
+                live_synced += 1
+                title = it.get("course_name") or it.get("title") or it.get("name") or f"Batch #{cid}"
+                logo = str(it.get("course_thumbnail") or it.get("exam_logo") or it.get("image") or it.get("banner") or "").replace("\\/", "/")
+                if cid in vault_map:
+                    vault_map[cid]["source"] = "vault_and_live"
+                    vault_map[cid]["is_enrolled"] = True
+                    if not vault_map[cid]["exam_logo"] and logo:
+                        vault_map[cid]["exam_logo"] = logo
+                else:
+                    vault_map[cid] = {
+                        "course_id": cid, "course_name": title,
+                        "category": it.get("exam_name") or it.get("category") or "Live Server Paid",
+                        "exam_logo": logo, "price_inr": float(it.get("price") or 0), "mrp_inr": 0,
+                        "validity_days": 365, "access_mode": "paid", "demo_count": 5,
+                        "flash_sale_ends_ts": 0, "flash_sale_label": "",
+                        "is_enrolled": True, "enrollment": {"expires_at": "Server Active", "days_left": 365},
+                        "total_videos": int(it.get("total_videos") or it.get("video_count") or 0),
+                        "test_series_id": str(it.get("test_series_id") or ""),
+                        "source": "live_server", "created_ts": _now_ts(),
+                    }
+
+        combos = [_clean(cb) for cb in core_db.sky_combos.find({"coaching_slug": slug, "active": {"$ne": False}}).sort("created_ts", DESCENDING)]
+        courses = sorted(vault_map.values(), key=lambda x: int(x.get("created_ts") or 0), reverse=True)
+        return jsonify({"ok": True, "total": len(courses), "live_synced": live_synced, "courses": courses, "combos": combos})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/vault-course/<course_id>/tree", methods=["GET"])
+def sky_vault_course_tree(slug, course_id):
+    """Auto-fetches Subjects -> Topics -> Lectures from ANY connected Course Vault MongoDB."""
+    try:
+        core_db, base_course_dbs = _get_dbs()
+        vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
+        subjects, topics, lectures = [], [], []
+        seen_sub, seen_top, seen_lec = set(), set(), set()
+
+        for vdb in vault_dbs:
+            try:
+                cols = set(vdb.list_collection_names())
+            except Exception:
+                continue
+            for scol in ("subjects", "vault_subjects"):
+                if scol in cols:
+                    for s in vdb[scol].find({"$or": [{"course_id": course_id}, {"batch_id": course_id}]}):
+                        sid = str(s.get("subject_id") or s.get("subjectid") or s.get("id") or "")
+                        if sid and sid not in seen_sub:
+                            seen_sub.add(sid)
+                            subjects.append({"subject_id": sid, "subject_name": s.get("subject_name") or s.get("name") or f"Subject {sid}", "subject_logo": s.get("subject_logo") or ""})
+            for tcol in ("topics", "vault_topics"):
+                if tcol in cols:
+                    for t in vdb[tcol].find({"$or": [{"course_id": course_id}, {"batch_id": course_id}]}):
+                        tid = str(t.get("topic_id") or t.get("topicid") or t.get("id") or "")
+                        if tid and tid not in seen_top:
+                            seen_top.add(tid)
+                            topics.append({"topic_id": tid, "subject_id": str(t.get("subject_id") or t.get("subjectid") or ""), "topic_name": t.get("topic_name") or t.get("name") or f"Topic {tid}"})
+            for lcol in ("lectures", "vault_lectures", "videos", "classes"):
+                if lcol in cols:
+                    for l in vdb[lcol].find({"$or": [{"course_id": course_id}, {"batch_id": course_id}]}).limit(2500):
+                        lid = str(l.get("lecture_id") or l.get("video_id") or l.get("id") or "")
+                        if lid and lid not in seen_lec:
+                            seen_lec.add(lid)
+                            yt = l.get("yt_video_id") or l.get("youtube_id") or ""
+                            src = l.get("source_video_url") or l.get("video_url") or l.get("file_link") or ""
+                            p1 = l.get("drive_pdf1_id") or l.get("source_pdf1_url") or l.get("pdf_link") or ""
+                            p2 = l.get("drive_pdf2_id") or l.get("source_pdf2_url") or l.get("pdf_link2") or ""
+                            lectures.append({
+                                "lecture_id": lid,
+                                "subject_id": str(l.get("subject_id") or l.get("subjectid") or ""),
+                                "subject_name": l.get("subject_name") or "",
+                                "topic_id": str(l.get("topic_id") or l.get("topicid") or ""),
+                                "topic_name": l.get("topic_name") or "",
+                                "seq_index": int(l.get("seq_index") or 0),
+                                "seq_code": str(l.get("seq_code") or "").zfill(3) if l.get("seq_code") else str(len(lectures) + 1).zfill(3),
+                                "title": l.get("title") or l.get("Title") or f"Class #{lid}",
+                                "date_and_time": l.get("date_and_time") or l.get("created_at") or "",
+                                "thumbnail": str(l.get("drive_thumb_url") or l.get("source_thumb") or l.get("thumbnail") or "").replace("\\/", "/"),
+                                "stream_type": "youtube" if yt else "hls",
+                                "stream_source": yt if yt else src,
+                                "pdf1_url": (f"https://drive.google.com/file/d/{p1}/preview" if (p1 and not str(p1).startswith("http")) else p1),
+                                "pdf2_url": (f"https://drive.google.com/file/d/{p2}/preview" if (p2 and not str(p2).startswith("http")) else p2),
+                            })
+
+        lectures.sort(key=lambda x: (x["seq_index"], x["lecture_id"]))
+        return jsonify({"ok": True, "subjects": subjects, "topics": topics, "lectures": lectures})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+# =========================================================================
+# 3. PAID TEST SERIES (LIVE SERVER + EXACT rwa_content_vault_db BACKUP!)
+# =========================================================================
+@bp_rwa_sky.route("/api/v1/sky/<slug>/paid-tests", methods=["GET"])
+def sky_paid_tests(slug):
+    try:
+        core_db, base_course_dbs = _get_dbs()
+        vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
+        user_token = (request.headers.get("X-User-Token") or request.args.get("token") or "").strip()
+        uid = (request.args.get("user_id") or "").strip()
+        coaching = core_db.coachings.find_one({"slug": slug}) or {}
+
+        rules_map = {str(r["item_id"]): _clean(r) for r in core_db.sky_access_rules.find({"coaching_slug": slug, "item_type": "test_series"})}
+        enrolled_map = _get_user_access_map(core_db, slug, uid)
+
+        series_map = {}
+        live_ok = False
+
+        # Step A: Live Server Test Series + Auto-Backup into sky_test_series_backup
+        if user_token:
+            raw = _fetch_rwa_upstream(
+                coaching, "my_test_series",
+                ["/get/test_series?start=0&search=&client_api_url=&exam_id=", "/get/test_series?start=10&search=&client_api_url=&exam_id="],
+                user_token, uid,
+            )
+            if raw:
+                live_ok = True
+                items = raw.get("data") if isinstance(raw, dict) else raw
+                if isinstance(items, dict):
+                    items = items.get("test_series") or items.get("list") or items.get("items") or []
+                for it in (items or []):
+                    if not isinstance(it, dict):
+                        continue
+                    sid = str(it.get("id") or it.get("series_id") or it.get("test_series_id") or "").strip()
+                    if not sid:
+                        continue
+                    doc = {
+                        "series_id": sid, "coaching_slug": slug,
+                        "title": it.get("title") or it.get("name") or f"Test Series #{sid}",
+                        "category": it.get("category") or it.get("exam_name") or "Paid Test Series",
+                        "banner": str(it.get("banner") or it.get("logo") or it.get("image") or "").replace("\\/", "/"),
+                        "total_tests": int(it.get("paidtest") or it.get("total_tests") or it.get("test_count") or 0),
+                        "price_inr": float(it.get("offer_price") or it.get("price") or 0),
+                        "source": "live_server", "is_enrolled": True,
+                        "updated_ts": _now_ts(), "updated_at": _now_str(),
+                    }
+                    series_map[sid] = doc
+                    core_db.sky_test_series_backup.update_one(
+                        {"coaching_slug": slug, "series_id": sid},
+                        {"$set": doc, "$setOnInsert": {"created_ts": _now_ts(), "created_at": _now_str()}},
+                        upsert=True,
+                    )
+
+        # Step B: Automatic Fallback from Rwa-app-main's exact `vault_series` & `sky_test_series_backup`
+        for bdoc in core_db.sky_test_series_backup.find({"coaching_slug": slug}):
+            sid = str(bdoc.get("series_id") or "")
+            if sid and sid not in series_map:
+                clean = _clean(bdoc)
+                clean["source"] = "mongodb_backup"
+                clean["restored_from_backup"] = True
+                series_map[sid] = clean
+
+        for vdb in vault_dbs:
+            try:
+                cols = set(vdb.list_collection_names())
+            except Exception:
+                continue
+            for scol in ("vault_series", "test_series", "vault_test_series"):
+                if scol not in cols:
+                    continue
+                for sd in vdb[scol].find({}).limit(400):
+                    sid = str(sd.get("series_id") or sd.get("id") or sd.get("examName") or "").strip()
+                    if sid and sid not in series_map:
+                        series_map[sid] = {
+                            "series_id": sid, "coaching_slug": slug,
+                            "title": sd.get("title") or sd.get("name") or sd.get("examName") or f"Series #{sid}",
+                            "category": sd.get("category") or "MongoDB Vault Backup",
+                            "banner": str(sd.get("logo") or sd.get("banner") or "").replace("\\/", "/"),
+                            "total_tests": int(sd.get("saved_tests_count") or sd.get("paidtest") or sd.get("total_tests") or 0),
+                            "price_inr": float(sd.get("offer_price") or sd.get("price") or sd.get("basePrice") or 0),
+                            "source": "mongodb_backup", "restored_from_backup": True,
+                            "updated_ts": int(sd.get("ts") or sd.get("updated_ts") or 0),
+                        }
+
+        for sid, sdoc in series_map.items():
+            rule = rules_map.get(sid) or {}
+            mode = str(rule.get("access_mode") or ("paid" if sdoc.get("price_inr", 0) > 0 else "free")).lower()
+            enr = enrolled_map.get(sid) or enrolled_map.get(sdoc.get("title", ""))
+            sdoc["access_mode"] = mode
+            sdoc["demo_count"] = int(rule.get("demo_count") or 5)
+            sdoc["price_inr"] = float(rule.get("price_inr") if rule.get("price_inr") is not None else sdoc.get("price_inr", 0))
+            sdoc["validity_days"] = int(rule.get("validity_days") or 365)
+            sdoc["flash_sale_ends_ts"] = int(rule.get("flash_sale_ends_ts") or 0)
+            sdoc["is_enrolled"] = bool(enr) or bool(sdoc.get("is_enrolled")) or mode == "free"
+            sdoc["enrollment"] = enr
+
+        # Step C: Native Raj CBT Exams + Exact `vault_test_titles` Backup Tests
+        cbt_exams = []
+        seen_eids = set()
+        for idx, ex in enumerate(core_db.cbt_exams.find({"coaching_slug": {"$in": [slug, "global"]}, "publish_status": {"$ne": "DRAFT"}}).sort("created_ts", DESCENDING)):
+            eid = str(ex.get("exam_id") or "")
+            if not eid or eid in seen_eids:
+                continue
+            seen_eids.add(eid)
+            sid = str(ex.get("series_id") or ex.get("category") or "general_cbt")
+            rule = rules_map.get(eid) or rules_map.get(sid) or {}
+            mode = str(rule.get("access_mode") or ("paid" if ex.get("is_paid") else "free")).lower()
+            enr = enrolled_map.get(eid) or enrolled_map.get(sid) or enrolled_map.get(ex.get("title", ""))
+            demo_n = int(rule.get("demo_count") or 5)
+            unlocked = bool(enr) or mode == "free" or (mode == "demo" and idx < demo_n)
+            cbt_exams.append({
+                "exam_id": eid, "series_id": sid, "title": ex.get("title"),
+                "category": ex.get("category") or "TCS CBT Test",
+                "duration_mins": ex.get("duration_mins", 60),
+                "marks_pos": ex.get("marks_pos", 2.0), "marks_neg": ex.get("marks_neg", 0.25),
+                "sections_count": len(ex.get("sections") or []) or 1,
+                "access_mode": mode, "demo_count": demo_n,
+                "price_inr": float(rule.get("price_inr") if rule.get("price_inr") is not None else (ex.get("price_inr") or 0)),
+                "is_unlocked": unlocked, "is_demo_free": (mode == "demo" and idx < demo_n and not bool(enr)),
+                "source": "raj_cbt_vault", "created_ts": int(ex.get("created_ts") or 0),
+            })
+
+        return jsonify({
+            "ok": True,
+            "live_server_online": live_ok,
+            "test_series": sorted(series_map.values(), key=lambda x: int(x.get("updated_ts") or x.get("created_ts") or 0), reverse=True),
+            "cbt_exams": cbt_exams,
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/vault-test-folders/<series_id>", methods=["GET"])
+def sky_vault_test_folders(slug, series_id):
+    """Exact Rwa-app-main `vault_folders` reader for MongoDB backup fallback."""
+    try:
+        core_db, base_course_dbs = _get_dbs()
+        vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
+        folders, seen = [], set()
+        for vdb in vault_dbs:
+            try:
+                if "vault_folders" not in vdb.list_collection_names():
+                    continue
+                for f in vdb.vault_folders.find({"series_id": str(series_id)}):
+                    sub_id = str(f.get("subject_id") or f.get("subjectid") or "-1")
+                    if sub_id not in seen:
+                        seen.add(sub_id)
+                        folders.append(_clean(f))
+            except Exception:
+                continue
+        return jsonify({"ok": True, "folders": folders})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/vault-test-titles/<series_id>", methods=["GET"])
+def sky_vault_test_titles(slug, series_id):
+    """Exact Rwa-app-main `vault_test_titles` reader for MongoDB backup fallback."""
+    try:
+        core_db, base_course_dbs = _get_dbs()
+        vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
+        sub_id = (request.args.get("subject_id") or "-1").strip()
+        tests, seen = [], set()
+        q = {"series_id": str(series_id)}
+        if sub_id and sub_id != "-1":
+            q["subject_id"] = sub_id
+        for vdb in vault_dbs:
+            try:
+                if "vault_test_titles" not in vdb.list_collection_names():
+                    continue
+                for t in vdb.vault_test_titles.find(q):
+                    tid = str(t.get("test_id") or t.get("id") or "")
+                    if tid and tid not in seen:
+                        seen.add(tid)
+                        tests.append(_clean(t))
+            except Exception:
+                continue
+        return jsonify({"ok": True, "tests": tests})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/vault-test-data/<test_id>", methods=["GET"])
+def sky_vault_test_data(slug, test_id):
+    """Exact Rwa-app-main `vault_test_data` full Q-Bank reader when live server removes a test!"""
+    try:
+        core_db, base_course_dbs = _get_dbs()
+        vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
+        tid = str(test_id).strip()
+        for vdb in vault_dbs:
+            try:
+                if "vault_test_data" not in vdb.list_collection_names():
+                    continue
+                doc = vdb.vault_test_data.find_one({"test_id": tid})
+                if doc:
+                    return jsonify({"ok": True, "source": "mongodb_backup", "test_data": _clean(doc)})
+            except Exception:
+                continue
+        return jsonify({"ok": False, "message": "Test backup not found in Vault"}), 404
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+# =========================================================================
+# 4. EXACT INDEX(14) + ADMIN.HTML PURCHASE ENGINE (DUAL UPI, QR, COUPON,
+#    REFER COINS, 12-DIGIT UTR, ACTIVATION CODES & REVENUE!)
+# =========================================================================
+@bp_rwa_sky.route("/api/v1/sky/<slug>/upi-next", methods=["POST"])
+def sky_upi_next(slug):
+    try:
+        core_db, _ = _get_dbs()
+        body = request.get_json(silent=True) or {}
+        rotate_turn = bool(body.get("rotate", True))
+        cfg = _get_sky_config(core_db, slug)
+        pc = cfg["payment_config"]
+        upi1, upi2 = str(pc.get("upi1") or "").strip(), str(pc.get("upi2") or "").strip()
+        mode = str(pc.get("mode") or "rotate").lower()
+        turn = int(pc.get("currentTurn") or 1)
+
+        if mode == "upi1" or not upi2:
+            final_upi, label = upi1, "UPI_1"
+        elif mode == "upi2" or not upi1:
+            final_upi, label = upi2, "UPI_2"
+        else:
+            final_upi = upi1 if turn == 1 else upi2
+            label = "UPI_1" if turn == 1 else "UPI_2"
+            if rotate_turn:
+                core_db.sky_master_config.update_one(
+                    {"coaching_slug": slug},
+                    {"$set": {"payment_config.currentTurn": 2 if turn == 1 else 1}},
+                    upsert=True,
+                )
+        return jsonify({
+            "ok": True, "upi_id": final_upi, "upi_label": label,
+            "qr_link": str(pc.get("qrLink") or "").strip(),
+            "merchant_name": pc.get("merchant_name") or "RWA Sky Portal",
+            "instructions": pc.get("instructions") or "",
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/coupon/apply", methods=["POST"])
+def sky_apply_coupon(slug):
+    try:
+        core_db, _ = _get_dbs()
+        body = request.get_json(silent=True) or {}
+        code = str(body.get("code") or "").strip().upper()
+        base_price = max(0.0, float(body.get("base_price") or 0))
+        item_id = str(body.get("item_id") or "").strip()
+        item_title = str(body.get("item_title") or "").strip()
+        if not code:
+            return jsonify({"ok": False, "message": "Enter coupon code"}), 400
+
+        cp = core_db.sky_coupons.find_one({"coaching_slug": {"$in": [slug, "global"]}, "code": code, "status": "Active"}) or core_db.coupons.find_one({"code": code, "active": {"$ne": False}})
+        if not cp:
+            return jsonify({"ok": False, "message": "❌ Coupon code is invalid or expired."}), 404
+
+        target_item = str(cp.get("item_id") or cp.get("examName") or "").strip()
+        if target_item and target_item not in ("ALL", item_id, item_title):
+            return jsonify({"ok": False, "message": "❌ This coupon is not valid for this Course / Test Series."}), 400
+
+        raw_dis = str(cp.get("discount") or cp.get("discount_pct") or cp.get("discount_flat") or "0").strip()
+        discount_val = round((base_price * float(raw_dis.replace("%", "").strip() or 0)) / 100.0, 2) if "%" in raw_dis else round(float(raw_dis or 0), 2)
+        discount_val = min(base_price, max(0.0, discount_val))
+        return jsonify({"ok": True, "code": code, "discount_val": discount_val, "final_after_coupon": max(0.0, round(base_price - discount_val, 2)), "message": f"✅ Discount ₹{discount_val} added (active for 5 mins)!"})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/utr/submit", methods=["POST"])
+def sky_submit_utr(slug):
+    try:
+        core_db, _ = _get_dbs()
+        body = request.get_json(silent=True) or {}
+        uid = str(body.get("user_id") or "").strip()
+        user_name = str(body.get("user_name") or "Student").strip()
+        phone = str(body.get("phone") or uid).strip()
+        item_id = str(body.get("item_id") or "").strip()
+        item_type = str(body.get("item_type") or "course").strip()
+        item_title = str(body.get("item_title") or f"Series #{item_id}").strip()
+        base_price = max(0.0, float(body.get("base_price") or 0))
+        coupon_code = str(body.get("coupon_code") or "").strip().upper()
+        coupon_discount = max(0.0, float(body.get("coupon_discount") or 0))
+        use_coins = max(0, int(body.get("use_coins") or 0))
+        utr = str(body.get("utr") or "").strip()
+        upi_used = str(body.get("upi_used") or "UPI_1").strip()
+        if not uid or not item_id:
+            return jsonify({"ok": False, "message": "Login karke dobara try karein."}), 400
+
+        cfg = _get_sky_config(core_db, slug)
+        rc = cfg.get("refer_coins") or {}
+        wallet = _ensure_user_wallet(core_db, slug, uid, user_name, phone)
+
+        after_coupon = max(0.0, base_price - min(base_price, coupon_discount))
+        coin_val = max(0.01, float(rc.get("coin_value_inr") or 1.0))
+        max_pct = max(0, min(100, int(rc.get("max_coin_usage_pct") or 100)))
+        coins_used = min(use_coins, int(wallet.get("coins") or 0), int((after_coupon * (max_pct / 100.0)) / coin_val)) if rc.get("enabled", True) else 0
+        coins_discount = round(coins_used * coin_val, 2)
+        final_amount = max(0.0, round(after_coupon - coins_discount, 2))
+
+        if final_amount > 0:
+            if len(utr) < 12:
+                return jsonify({"ok": False, "message": "Please enter correct 12-Digit Reference/UTR Number!"}), 400
+            if core_db.sky_pending_payments.find_one({"utr": utr}):
+                return jsonify({"ok": False, "message": "❌ This UTR has already been submitted!"}), 409
+        else:
+            utr = f"COINS_{uuid.uuid4().hex[:10].upper()}"
+            upi_used = "COINS_100PCT"
+
+        if coins_used > 0:
+            core_db.sky_wallets.update_one({"coaching_slug": slug, "user_id": uid}, {"$inc": {"coins": -coins_used, "total_spent": coins_used}})
+            core_db.sky_coin_txns.insert_one({
+                "txn_id": f"ctx_{uuid.uuid4().hex[:8]}", "coaching_slug": slug, "user_id": uid,
+                "type": "debit", "amount": coins_used, "reason": f"Redeemed for {item_title}",
+                "created_ts": _now_ts(), "created_at": _now_str(),
+            })
+
+        rule = core_db.sky_access_rules.find_one({"coaching_slug": slug, "item_type": item_type, "item_id": item_id}) or {}
+        validity_days = int(rule.get("validity_days") or 365)
+        auto_unlocked = final_amount == 0
+
+        pay_doc = {
+            "utr": utr, "coaching_slug": slug, "user_id": uid, "userNum": phone, "userName": user_name,
+            "item_id": item_id, "item_type": item_type, "examName": item_title,
+            "base_price": base_price, "coupon_code": coupon_code, "coupon_discount": coupon_discount,
+            "coins_used": coins_used, "coins_discount": coins_discount, "amount": final_amount,
+            "upiUsed": upi_used, "validity_days": validity_days,
+            "status": "Used" if auto_unlocked else "Pending",
+            "timestamp": _now_ist().isoformat(), "created_ts": _now_ts(), "created_at": _now_str(),
+        }
+        core_db.sky_pending_payments.insert_one(pay_doc)
+
+        if auto_unlocked:
+            _grant_enrollment(core_db, slug, uid, item_type, item_id, item_title, validity_days)
+            _create_auto_notification(core_db, slug, f"🎉 {item_title} Unlocked!", f"Coins/Coupon se aapka {item_title} turant unlock ho gaya hai!", "course" if item_type == "course" else "test_series", item_id, target_type="users", target_user_ids=[uid])
+        else:
+            _send_admin_tg_alert(core_db, slug, "order", f"╭─── <b>💳 NEW UTR PAYMENT</b> ───╮\n│ 🧾 UTR: <code>{utr}</code>\n│ 👤 {user_name} ({phone})\n│ 📚 {item_title}\n│ 💰 ₹{final_amount} (Coins: {coins_used})\n│ 🏦 {upi_used}\n╰────────────────────────╯")
+
+        return jsonify({"ok": True, "auto_unlocked": auto_unlocked, "payment": _clean(pay_doc), "message": "✅ Unlocked instantly!" if auto_unlocked else "✅ Request Submitted! Admin will verify UTR and unlock shortly."})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/code/redeem", methods=["POST"])
+def sky_redeem_activation_code(slug):
+    try:
+        core_db, _ = _get_dbs()
+        body = request.get_json(silent=True) or {}
+        uid, code = str(body.get("user_id") or "").strip(), str(body.get("code") or "").strip().upper()
+        if not uid or not code:
+            return jsonify({"ok": False, "message": "User ID & Activation Code required"}), 400
+        cd = core_db.sky_activation_codes.find_one({"coaching_slug": {"$in": [slug, "global"]}, "code": code, "status": "Unused"})
+        if not cd:
+            return jsonify({"ok": False, "message": "❌ Invalid or already used Activation Code."}), 404
+        core_db.sky_activation_codes.update_one({"_id": cd["_id"]}, {"$set": {"status": "Used", "used_by": uid, "used_at": _now_str(), "used_ts": _now_ts()}})
+        _grant_enrollment(core_db, slug, uid, str(cd.get("item_type") or "course"), str(cd.get("item_id") or cd.get("examName") or ""), str(cd.get("examName") or "Premium Series"), int(cd.get("validity_days") or 365))
+        return jsonify({"ok": True, "message": f"✅ {cd.get('examName')} unlocked via Activation Code!"})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+# =========================================================================
+# 5. WALLET, 3-STATE VIDEO STATUS, PROGRESS, SUPPORT, REQUESTS, REVIEWS,
+#    BOOKMARKS/MISTAKES, BANNERS, NOTIFICATIONS, HUB & PROFILE
+# =========================================================================
+@bp_rwa_sky.route("/api/v1/sky/<slug>/wallet", methods=["GET"])
+def sky_wallet(slug):
+    try:
+        core_db, _ = _get_dbs()
+        uid = (request.args.get("user_id") or "").strip()
+        if not uid:
+            return jsonify({"ok": False, "message": "user_id required"}), 400
+        wallet = _ensure_user_wallet(core_db, slug, uid)
+        txns = [_clean(t) for t in core_db.sky_coin_txns.find({"coaching_slug": slug, "user_id": uid}).sort("created_ts", DESCENDING).limit(50)]
+        payments = [_clean(o) for o in core_db.sky_pending_payments.find({"coaching_slug": slug, "user_id": uid}).sort("created_ts", DESCENDING).limit(30)]
+        return jsonify({"ok": True, "wallet": wallet, "transactions": txns, "payments": payments})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/lecture-status", methods=["GET", "POST"])
+def sky_lecture_status(slug):
+    try:
+        core_db, _ = _get_dbs()
+        if request.method == "POST":
+            body = request.get_json(silent=True) or {}
+            uid, lid = str(body.get("user_id") or "").strip(), str(body.get("lecture_id") or "").strip()
+            cid = str(body.get("course_id") or "general").strip()
+            status = str(body.get("status") or "not_complete").lower()
+            if status not in ("not_complete", "completed", "revision"):
+                status = "not_complete"
+            if not uid or not lid:
+                return jsonify({"ok": False, "message": "user_id & lecture_id required"}), 400
+            doc = {
+                "coaching_slug": slug, "user_id": uid, "lecture_id": lid, "course_id": cid,
+                "course_name": str(body.get("course_name") or ""), "title": str(body.get("title") or ""),
+                "status": status, "updated_ts": _now_ts(), "updated_at": _now_str(),
+            }
+            core_db.sky_lecture_status.update_one({"coaching_slug": slug, "user_id": uid, "lecture_id": lid}, {"$set": doc}, upsert=True)
+            if status == "completed":
+                core_db.sky_user_progress.update_one({"coaching_slug": slug, "user_id": uid}, {"$addToSet": {f"watched_by_course.{cid}": lid, "all_watched_lectures": lid}, "$set": {"updated_at": _now_str()}}, upsert=True)
+            elif status == "not_complete":
+                core_db.sky_user_progress.update_one({"coaching_slug": slug, "user_id": uid}, {"$pull": {f"watched_by_course.{cid}": lid, "all_watched_lectures": lid}, "$set": {"updated_at": _now_str()}})
+            return jsonify({"ok": True, "item": doc})
+
+        q = {"coaching_slug": slug, "user_id": (request.args.get("user_id") or "").strip()}
+        if request.args.get("status"):
+            q["status"] = request.args.get("status").strip().lower()
+        rows = [_clean(d) for d in core_db.sky_lecture_status.find(q).sort("updated_ts", DESCENDING).limit(500)]
+        return jsonify({"ok": True, "statuses": {r["lecture_id"]: r["status"] for r in rows}, "items": rows})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/progress", methods=["GET", "POST"])
+def sky_user_progress(slug):
+    try:
+        core_db, base_course_dbs = _get_dbs()
+        if request.method == "POST":
+            body = request.get_json(silent=True) or {}
+            uid = str(body.get("user_id") or "").strip()
+            if not uid:
+                return jsonify({"ok": False, "message": "user_id required"}), 400
+            kind = str(body.get("kind") or "video").lower()
+            day_key = _today_str()
+            inc_ops, add_set = {}, {}
+            set_ops = {"updated_at": _now_str(), "last_login_at": _now_str(), "coaching_slug": slug, "user_id": uid}
+            if kind == "video":
+                cid, lid = str(body.get("course_id") or "general"), str(body.get("lecture_id") or "")
+                delta = max(0, min(3600, int(body.get("delta_sec") or 15)))
+                inc_ops["total_watch_sec"] = delta
+                inc_ops[f"daily_engagement.{day_key}"] = delta
+                set_ops[f"course_meta.{cid}.course_name"] = str(body.get("course_name") or f"Batch #{cid}")
+                if body.get("is_demo"):
+                    set_ops["watched_demo"] = True
+                if lid:
+                    add_set[f"watched_by_course.{cid}"] = lid
+                    add_set["all_watched_lectures"] = lid
+            elif kind == "test":
+                inc_ops["tests_attempted"] = 1
+                inc_ops[f"daily_engagement.{day_key}"] = 60
+            elif kind == "quiz":
+                inc_ops["quizzes_done"] = 1
+                inc_ops[f"daily_engagement.{day_key}"] = 30
+            upd = {"$set": set_ops}
+            if inc_ops:
+                upd["$inc"] = inc_ops
+            if add_set:
+                upd["$addToSet"] = add_set
+            core_db.sky_user_progress.update_one({"coaching_slug": slug, "user_id": uid}, upd, upsert=True)
+            return jsonify({"ok": True})
+
+        uid = (request.args.get("user_id") or "").strip()
+        if not uid:
+            return jsonify({"ok": False, "message": "user_id required"}), 400
+
+        vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
+        pdoc = core_db.sky_user_progress.find_one({"coaching_slug": slug, "user_id": uid}) or {}
+        watched_by_course = pdoc.get("watched_by_course") or {}
+        all_watched = pdoc.get("all_watched_lectures") or []
+        rev_items = [_clean(r) for r in core_db.sky_lecture_status.find({"coaching_slug": slug, "user_id": uid, "status": "revision"}).sort("updated_ts", DESCENDING)]
+        rev_by_c = {}
+        for r in rev_items:
+            rev_by_c[r.get("course_id", "")] = rev_by_c.get(r.get("course_id", ""), 0) + 1
+
+        course_seen = {}
+        for vdb in vault_dbs:
+            for item in _read_vault_courses_from_db(vdb, slug):
+                cid = item["course_id"]
+                if cid not in course_seen or item["total_videos"] > course_seen[cid]["total_videos"]:
+                    course_seen[cid] = item
+
+        enrolled_courses, tot_v_all, tot_d_all = [], 0, 0
+        for cid, c in course_seen.items():
+            total_v = c["total_videos"]
+            done_v = len(watched_by_course.get(cid) or [])
+            tot_v_all += total_v
+            tot_d_all += min(done_v, total_v) if total_v > 0 else done_v
+            enrolled_courses.append({
+                "course_id": cid, "course_name": c["course_name"],
+                "completed_videos": done_v, "revision_videos": rev_by_c.get(cid, 0),
+                "total_videos": total_v, "remaining_videos": max(0, total_v - done_v),
+                "completion_pct": min(100, int(round((done_v / total_v) * 100))) if total_v > 0 else (100 if done_v > 0 else 0),
+            })
+        enrolled_courses.sort(key=lambda x: x["completion_pct"], reverse=True)
+        overall_pct = int(round((tot_d_all / tot_v_all) * 100)) if tot_v_all > 0 else 0
+
+        attempts = list(core_db.cbt_attempts.find({"coaching_slug": slug, "user_id": uid}).sort("created_ts", DESCENDING).limit(60))
+        all_exams = list(core_db.cbt_exams.find({"coaching_slug": {"$in": [slug, "global"]}, "publish_status": {"$ne": "DRAFT"}}))
+        series_totals, ex_map = {}, {}
+        for ex in all_exams:
+            sn = ex.get("category") or "General Mock Tests"
+            series_totals[sn] = series_totals.get(sn, 0) + 1
+            ex_map[ex.get("exam_id")] = {"series": sn, "title": ex.get("title") or ex.get("exam_id")}
+
+        done_by_s, scorecards, wrong_ids = {}, [], []
+        for att in attempts:
+            eid = att.get("exam_id")
+            info = ex_map.get(eid) or {"series": "General Mock Tests", "title": eid}
+            done_by_s.setdefault(info["series"], set()).add(eid)
+            for wq in (att.get("wrong_q_ids") or []):
+                if wq not in wrong_ids:
+                    wrong_ids.append(wq)
+            scorecards.append({
+                "exam_id": eid, "exam_title": info["title"],
+                "score": att.get("score", 0), "max_marks": att.get("max_marks", 0),
+                "correct": att.get("correct", 0), "incorrect": att.get("incorrect", 0),
+                "accuracy_pct": att.get("accuracy_pct", 0), "submitted_at": att.get("submitted_at") or "",
+            })
+
+        enrolled_test_series = [
+            {"series_name": sn, "attempted_tests": len(done_by_s.get(sn) or set()), "total_tests": tot_t,
+             "remaining_tests": max(0, tot_t - len(done_by_s.get(sn) or set())),
+             "completion_pct": min(100, int(round((len(done_by_s.get(sn) or set()) / tot_t) * 100))) if tot_t > 0 else 0}
+            for sn, tot_t in series_totals.items()
+        ]
+
+        daily_raw = pdoc.get("daily_engagement") or {}
+        engagement_30d, streak_days, broken = [], 0, False
+        for i in range(0, 30):
+            ds = (_now_ist() - timedelta(days=i)).strftime("%Y-%m-%d")
+            mins = round(int(daily_raw.get(ds) or 0) / 60, 1)
+            engagement_30d.insert(0, {"date": ds, "minutes": mins})
+            if not broken:
+                if mins > 0:
+                    streak_days += 1
+                elif i > 0:
+                    broken = True
+
+        return jsonify({
+            "ok": True,
+            "summary": {
+                "videos_watched": len(all_watched), "revision_count": len(rev_items),
+                "total_watch_sec": int(pdoc.get("total_watch_sec") or 0),
+                "tests_attempted": max(int(pdoc.get("tests_attempted") or 0), len(attempts)),
+                "quizzes_done": int(pdoc.get("quizzes_done") or 0),
+                "overall_course_pct": overall_pct, "streak_days": streak_days,
+                "mistakes_count": len(wrong_ids), "last_login_at": pdoc.get("last_login_at") or _now_str(),
+            },
+            "enrolled_courses": enrolled_courses, "revision_classes": rev_items[:40],
+            "enrolled_test_series": enrolled_test_series, "recent_scorecards": scorecards[:20],
+            "engagement_30d": engagement_30d,
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/support", methods=["GET", "POST"])
+def sky_support(slug):
+    try:
+        core_db, _ = _get_dbs()
+        if request.method == "POST":
+            body = request.get_json(silent=True) or {}
+            uid, msg = str(body.get("user_id") or "").strip(), str(body.get("message") or "").strip()
+            if not uid or not msg:
+                return jsonify({"ok": False, "message": "user_id & message required"}), 400
+            tid = f"tkt_{uuid.uuid4().hex[:8]}"
+            doc = {
+                "ticket_id": tid, "coaching_slug": slug, "user_id": uid,
+                "user_name": str(body.get("user_name") or "Student"),
+                "category": str(body.get("category") or "General Help"),
+                "subject": str(body.get("subject") or "Support Ticket")[:140],
+                "message": msg[:2000], "meta_ref": str(body.get("meta_ref") or ""),
+                "status": "open", "replies": [],
+                "created_ts": _now_ts(), "created_at": _now_str(), "updated_at": _now_str(),
+            }
+            core_db.sky_support_tickets.insert_one(doc)
+            _send_admin_tg_alert(core_db, slug, "support", f"🆘 <b>Support Ticket {tid}</b>\n👤 {doc['user_name']} ({uid})\n📌 {doc['subject']}\n💬 {msg[:300]}")
+            return jsonify({"ok": True, "ticket": _clean(doc)})
+        q = {"coaching_slug": slug}
+        if request.args.get("user_id"):
+            q["user_id"] = request.args.get("user_id").strip()
+        return jsonify({"ok": True, "tickets": [_clean(d) for d in core_db.sky_support_tickets.find(q).sort("created_ts", DESCENDING).limit(60)]})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/requests", methods=["GET", "POST"])
+def sky_requests(slug):
+    try:
+        core_db, _ = _get_dbs()
+        if request.method == "POST":
+            body = request.get_json(silent=True) or {}
+            uid, title = str(body.get("user_id") or "").strip(), str(body.get("title") or "").strip()
+            if not uid or not title:
+                return jsonify({"ok": False, "message": "user_id & title required"}), 400
+            rid = f"req_{uuid.uuid4().hex[:8]}"
+            doc = {
+                "req_id": rid, "coaching_slug": slug, "user_id": uid,
+                "user_name": str(body.get("user_name") or "Student"),
+                "req_type": str(body.get("req_type") or "course"),
+                "title": title[:160], "details": str(body.get("details") or "")[:1500],
+                "status": "pending", "dev_reply": "", "replied_at": "",
+                "created_ts": _now_ts(), "created_at": _now_str(),
+            }
+            core_db.sky_course_requests.insert_one(doc)
+            _send_admin_tg_alert(core_db, slug, "request", f"📩 <b>Course/Test Request {rid}</b>\n👤 {doc['user_name']} ({uid})\n🎯 {title}\n📝 {doc['details'][:300]}")
+            return jsonify({"ok": True, "request": _clean(doc)})
+        q = {"coaching_slug": slug}
+        if request.args.get("user_id"):
+            q["user_id"] = request.args.get("user_id").strip()
+        return jsonify({"ok": True, "requests": [_clean(d) for d in core_db.sky_course_requests.find(q).sort("created_ts", DESCENDING).limit(60)]})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/reviews", methods=["GET", "POST"])
+def sky_reviews(slug):
+    try:
+        core_db, _ = _get_dbs()
+        if request.method == "POST":
+            body = request.get_json(silent=True) or {}
+            msg = str(body.get("message") or "").strip()
+            if not msg:
+                return jsonify({"ok": False, "message": "Message required"}), 400
+            doc = {
+                "review_id": f"rev_{uuid.uuid4().hex[:8]}", "coaching_slug": slug,
+                "kind": str(body.get("kind") or "review").lower(),
+                "user_id": str(body.get("user_id") or "guest"),
+                "user_name": str(body.get("user_name") or "Student"),
+                "rating": max(1, min(5, int(body.get("rating") or 5))),
+                "message": msg[:1500], "admin_reply": "", "status": "approved",
+                "created_ts": _now_ts(), "created_at": _now_str(),
+            }
+            core_db.sky_reviews.insert_one(doc)
+            return jsonify({"ok": True, "review": _clean(doc)})
+        return jsonify({"ok": True, "reviews": [_clean(d) for d in core_db.sky_reviews.find({"coaching_slug": slug, "status": {"$ne": "hidden"}}).sort("created_ts", DESCENDING).limit(60)]})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/bookmarks", methods=["GET", "POST", "DELETE"])
+def sky_bookmarks(slug):
+    try:
+        core_db, _ = _get_dbs()
+        if request.method == "POST":
+            body = request.get_json(silent=True) or {}
+            uid = str(body.get("user_id") or "").strip()
+            qid = str(body.get("q_id") or f"bq_{uuid.uuid4().hex[:8]}").strip()
+            if not uid:
+                return jsonify({"ok": False, "message": "user_id required"}), 400
+            doc = {
+                "coaching_slug": slug, "user_id": uid, "q_id": qid,
+                "bucket": str(body.get("bucket") or "bookmark"),
+                "exam_title": str(body.get("exam_title") or "Mock Test"),
+                "subject": str(body.get("subject") or "General"),
+                "question_en": str(body.get("question_en") or ""), "question_hi": str(body.get("question_hi") or ""),
+                "options_en": body.get("options_en") or [], "options_hi": body.get("options_hi") or [],
+                "correct_index": int(body.get("correct_index") or 0),
+                "solution": str(body.get("solution") or ""), "saved_ts": _now_ts(), "saved_at": _now_str(),
+            }
+            core_db.sky_bookmarked_questions.update_one({"coaching_slug": slug, "user_id": uid, "q_id": qid, "bucket": doc["bucket"]}, {"$set": doc}, upsert=True)
+            return jsonify({"ok": True, "bookmark": doc})
+        if request.method == "DELETE":
+            core_db.sky_bookmarked_questions.delete_one({"coaching_slug": slug, "user_id": (request.args.get("user_id") or "").strip(), "q_id": (request.args.get("q_id") or "").strip(), "bucket": (request.args.get("bucket") or "bookmark").strip()})
+            return jsonify({"ok": True})
+        q = {"coaching_slug": slug, "user_id": (request.args.get("user_id") or "").strip()}
+        if request.args.get("bucket"):
+            q["bucket"] = request.args.get("bucket").strip()
+        return jsonify({"ok": True, "bookmarks": [_clean(d) for d in core_db.sky_bookmarked_questions.find(q).sort("saved_ts", DESCENDING).limit(250)]})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/banners", methods=["GET"])
+def sky_auto_banners(slug):
+    try:
+        core_db, base_course_dbs = _get_dbs()
+        vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
+        items = []
+        for b in core_db.sky_banners.find({"coaching_slug": {"$in": [slug, "global"]}, "enabled": {"$ne": False}}):
+            items.append({
+                "banner_id": b.get("banner_id"), "kind": "admin_banner", "badge": b.get("badge") or "FEATURED",
+                "title": b.get("title") or "", "subtitle": b.get("subtitle") or "", "image_url": b.get("image_url") or "",
+                "action_type": b.get("action_type") or "url", "action_value": b.get("action_value") or "",
+                "flash_sale_ends_ts": int(b.get("flash_sale_ends_ts") or 0), "created_ts": int(b.get("created_ts") or 0),
+            })
+        seen_c, seen_s = set(), set()
+        for vdb in vault_dbs:
+            for c in _read_vault_courses_from_db(vdb, slug)[:6]:
+                if c["course_id"] not in seen_c:
+                    seen_c.add(c["course_id"])
+                    items.append({
+                        "banner_id": f"course_{c['course_id']}", "kind": "new_course", "badge": "NEW BATCH",
+                        "title": c["course_name"], "subtitle": f"{c['category']} • Tap to Open", "image_url": c["exam_logo"],
+                        "action_type": "course", "action_value": c["course_id"], "flash_sale_ends_ts": 0, "created_ts": c["created_ts"],
+                    })
+            try:
+                if "vault_series" in vdb.list_collection_names():
+                    for sd in vdb.vault_series.find({}).sort("ts", DESCENDING).limit(4):
+                        sid = str(sd.get("series_id") or sd.get("id") or "")
+                        if sid and sid not in seen_s:
+                            seen_s.add(sid)
+                            items.append({
+                                "banner_id": f"series_{sid}", "kind": "new_test_series", "badge": "TEST SERIES",
+                                "title": sd.get("title") or f"Test Series #{sid}", "subtitle": "Official Mock Series • Tap to Open",
+                                "image_url": str(sd.get("logo") or "").replace("\\/", "/"),
+                                "action_type": "test_series", "action_value": sid, "flash_sale_ends_ts": 0, "created_ts": int(sd.get("ts") or 0),
+                            })
+            except Exception:
+                pass
+        for ex in core_db.cbt_exams.find({"coaching_slug": {"$in": [slug, "global"]}, "publish_status": {"$ne": "DRAFT"}}).sort("created_ts", DESCENDING).limit(5):
+            items.append({
+                "banner_id": f"exam_{ex.get('exam_id')}", "kind": "new_test", "badge": "NEW MOCK TEST",
+                "title": ex.get("title") or "New Mock Test", "subtitle": f"{ex.get('category') or 'TCS CBT'} • {ex.get('duration_mins', 60)} Mins",
+                "image_url": ex.get("banner_url") or "", "action_type": "test", "action_value": str(ex.get("exam_id") or ""),
+                "flash_sale_ends_ts": 0, "created_ts": int(ex.get("created_ts") or 0),
+            })
+        items.sort(key=lambda x: int(x.get("created_ts") or 0), reverse=True)
+        return jsonify({"ok": True, "banners": items[:12]})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/notifications", methods=["GET"])
+def sky_notifications(slug):
+    try:
+        core_db, _ = _get_dbs()
+        uid, phone = (request.args.get("user_id") or "").strip(), (request.args.get("phone") or "").strip()
+        enrolled_set = set(_get_user_access_map(core_db, slug, uid).keys())
+        for x in (request.args.get("course_ids") or "").split(","):
+            if x.strip():
+                enrolled_set.add(x.strip())
+        is_paid = bool(enrolled_set)
+        pdoc = core_db.sky_user_progress.find_one({"coaching_slug": slug, "user_id": uid}) or {} if uid else {}
+        watched_demo_no_buy = bool(pdoc.get("watched_demo")) and not is_paid
+        act = core_db.sky_user_activity.find_one({"coaching_slug": slug, "user_id": uid}) or {} if uid else {}
+        is_inactive_5d = (_now_ts() - int(act.get("last_active_ts") or _now_ts())) >= (5 * 86400)
+
+        rows = list(core_db.sky_notifications.find({"coaching_slug": {"$in": [slug, "global"]}, "active": {"$ne": False}}).sort("created_ts", DESCENDING).limit(100))
+        matched = []
+        for n in rows:
+            tt = str(n.get("target_type") or "all").lower()
+            if tt == "all":
+                ok = True
+            elif tt == "users":
+                tu = {str(x).strip() for x in (n.get("target_user_ids") or []) if str(x).strip()}
+                ok = bool((uid and uid in tu) or (phone and phone in tu))
+            elif tt == "courses":
+                tc = {str(x).strip() for x in (n.get("target_course_ids") or []) if str(x).strip()}
+                ok = bool(enrolled_set.intersection(tc))
+            elif tt == "paid_users":
+                ok = is_paid
+            elif tt == "free_users":
+                ok = not is_paid
+            elif tt == "demo_watchers":
+                ok = watched_demo_no_buy
+            elif tt == "inactive_5d":
+                ok = is_inactive_5d
+            else:
+                ok = True
+            if ok:
+                matched.append(_clean(n))
+        return jsonify({"ok": True, "notifications": matched[:60]})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/hub/<hub_type>", methods=["GET"])
+def sky_hub_public(slug, hub_type):
+    try:
+        core_db, _ = _get_dbs()
+        rows = [_clean(d) for d in core_db.sky_hub_items.find({"coaching_slug": {"$in": [slug, "global"]}, "hub_type": hub_type, "enabled": {"$ne": False}}).sort("created_ts", DESCENDING).limit(100)]
+        return jsonify({"ok": True, "items": rows})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/toppers", methods=["GET"])
+def sky_weekly_toppers(slug):
+    try:
+        core_db, _ = _get_dbs()
+        week_ago = _now_ts() - (7 * 86400)
+        pipe = [
+            {"$match": {"coaching_slug": slug, "created_ts": {"$gte": week_ago}}},
+            {"$group": {"_id": "$user_id", "name": {"$last": "$student_name"}, "total_score": {"$sum": "$score"}, "tests": {"$sum": 1}, "avg_acc": {"$avg": "$accuracy_pct"}}},
+            {"$sort": {"total_score": -1}}, {"$limit": 5},
+        ]
+        toppers = [{"rank": i, "user_id": r["_id"], "name": r.get("name") or "Topper", "score": round(float(r.get("total_score") or 0), 1), "tests": int(r.get("tests") or 0), "accuracy_pct": round(float(r.get("avg_acc") or 0), 1)} for i, r in enumerate(core_db.cbt_attempts.aggregate(pipe), 1)]
+        return jsonify({"ok": True, "toppers": toppers})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/create-test-questions", methods=["GET"])
+def sky_create_test_questions(slug):
+    try:
+        core_db, _ = _get_dbs()
+        subject = (request.args.get("subject") or "").strip()
+        count = max(5, min(50, int(request.args.get("count") or 10)))
+        q = {"coaching_slug": {"$in": [slug, "global"]}}
+        if subject and subject.lower() != "all":
+            q["subject"] = {"$regex": subject, "$options": "i"}
+        docs = [_clean(d) for d in core_db.cbt_questions.find(q).limit(count * 2)]
+        subjects = sorted({str(d.get("subject") or "General") for d in core_db.cbt_questions.find({"coaching_slug": {"$in": [slug, "global"]}}, {"subject": 1})})
+        return jsonify({"ok": True, "subjects": subjects, "questions": docs[:count]})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/sky/<slug>/profile", methods=["GET", "POST"])
+def sky_profile(slug):
+    try:
+        core_db, _ = _get_dbs()
+        if request.method == "POST":
+            body = request.get_json(silent=True) or {}
+            uid = str(body.get("user_id") or "").strip()
+            if not uid:
+                return jsonify({"ok": False, "message": "user_id required"}), 400
+            fields = ["name", "phone", "email", "state", "city", "category", "gender", "target_exam", "avatar_url"]
+            upd = {k: str(body[k]).strip() for k in fields if k in body}
+            upd.update({"coaching_slug": slug, "user_id": uid, "updated_at": _now_str()})
+            core_db.sky_profiles.update_one({"coaching_slug": slug, "user_id": uid}, {"$set": upd}, upsert=True)
+            return jsonify({"ok": True, "profile": upd})
+        doc = core_db.sky_profiles.find_one({"coaching_slug": slug, "user_id": (request.args.get("user_id") or "").strip()})
+        return jsonify({"ok": True, "profile": _clean(doc) if doc else {}})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+# =========================================================================
+# 6. UNIFIED ADMIN APIs (EXACT ADMIN.HTML + A-TO-Z RWA SKY CONTROL!)
+# =========================================================================
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/config", methods=["GET", "POST"])
+def admin_sky_config(slug):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, _ = _get_dbs()
+    if request.method == "GET":
+        return jsonify({"ok": True, "config": _get_sky_config(core_db, slug)})
+    body = request.get_json(silent=True) or {}
+    cur = _get_sky_config(core_db, slug)
+    for k in ("branding", "payment_config", "refer_coins", "backup_popup", "security", "auto_notifications", "telegram_alerts", "maintenance", "version_control", "feature_toggles"):
+        if isinstance(body.get(k), dict):
+            cur[k] = {**cur[k], **body[k]}
+    if isinstance(body.get("join_links"), list):
+        cur["join_links"] = body["join_links"]
+    cur["updated_at"] = _now_str()
+    core_db.sky_master_config.update_one({"coaching_slug": slug}, {"$set": cur}, upsert=True)
+    return jsonify({"ok": True, "config": cur})
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/utr", methods=["GET", "POST"])
+def admin_sky_utr(slug):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, _ = _get_dbs()
+    if request.method == "GET":
+        sf = (request.args.get("status") or "Pending").strip()
+        q = {"coaching_slug": slug}
+        if sf != "ALL":
+            q["status"] = sf
+        return jsonify({"ok": True, "payments": [_clean(d) for d in core_db.sky_pending_payments.find(q).sort("created_ts", DESCENDING).limit(100)]})
+    body = request.get_json(silent=True) or {}
+    utr, action = str(body.get("utr") or "").strip(), str(body.get("action") or "approve").lower()
+    pdoc = core_db.sky_pending_payments.find_one({"utr": utr})
+    if not pdoc:
+        return jsonify({"ok": False, "message": "UTR record not found"}), 404
+    if action == "approve":
+        core_db.sky_pending_payments.update_one({"utr": utr}, {"$set": {"status": "Used", "updated_at": _now_str()}})
+        _grant_enrollment(core_db, slug, pdoc["user_id"], pdoc.get("item_type", "course"), pdoc["item_id"], pdoc.get("examName", "Batch"), int(pdoc.get("validity_days") or 365))
+        _create_auto_notification(core_db, slug, f"✅ Payment Approved: {pdoc.get('examName')}", f"UTR {utr} verify ho gaya hai! Tap karke apna course/test start karein.", "course" if pdoc.get("item_type") == "course" else "test_series", pdoc["item_id"], target_type="users", target_user_ids=[pdoc["user_id"]])
+    elif action == "reject":
+        core_db.sky_pending_payments.update_one({"utr": utr}, {"$set": {"status": "Rejected", "updated_at": _now_str()}})
+        cu = int(pdoc.get("coins_used") or 0)
+        if cu > 0:
+            core_db.sky_wallets.update_one({"coaching_slug": slug, "user_id": pdoc["user_id"]}, {"$inc": {"coins": cu}})
+            core_db.sky_coin_txns.insert_one({"txn_id": f"ctx_{uuid.uuid4().hex[:8]}", "coaching_slug": slug, "user_id": pdoc["user_id"], "type": "credit", "amount": cu, "reason": f"Refund for rejected UTR {utr}", "created_ts": _now_ts(), "created_at": _now_str()})
+    return jsonify({"ok": True})
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/codes", methods=["GET", "POST", "DELETE"])
+def admin_sky_codes(slug):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, _ = _get_dbs()
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        part = lambda: "".join(random.choices(string.ascii_uppercase + string.digits, k=4))
+        code = str(body.get("code") or f"{part()}-{part()}-{part()}-{part()}").strip().upper()
+        doc = {
+            "coaching_slug": slug, "code": code, "item_type": str(body.get("item_type") or "course"),
+            "item_id": str(body.get("item_id") or ""), "examName": str(body.get("examName") or "Premium Series"),
+            "finalPricePaid": float(body.get("finalPricePaid") or 0), "validity_days": int(body.get("validity_days") or 365),
+            "status": "Unused", "created_ts": _now_ts(), "created_at": _now_str(),
+        }
+        core_db.sky_activation_codes.update_one({"code": code}, {"$set": doc}, upsert=True)
+        return jsonify({"ok": True, "code_doc": doc})
+    if request.method == "DELETE":
+        core_db.sky_activation_codes.delete_one({"code": (request.args.get("code") or "").strip().upper()})
+        return jsonify({"ok": True})
+    return jsonify({"ok": True, "codes": [_clean(d) for d in core_db.sky_activation_codes.find({"coaching_slug": slug}).sort("created_ts", DESCENDING).limit(100)]})
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/coupons", methods=["GET", "POST", "DELETE"])
+def admin_sky_coupons(slug):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, _ = _get_dbs()
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        code, dis = str(body.get("code") or "").strip().upper(), str(body.get("discount") or "").strip()
+        if not code or not dis:
+            return jsonify({"ok": False, "message": "code & discount required"}), 400
+        doc = {"coaching_slug": slug, "code": code, "discount": dis, "item_id": str(body.get("item_id") or "ALL"), "examName": str(body.get("examName") or "ALL"), "status": "Active", "created_ts": _now_ts(), "created_at": _now_str()}
+        core_db.sky_coupons.update_one({"coaching_slug": slug, "code": code}, {"$set": doc}, upsert=True)
+        return jsonify({"ok": True, "coupon": doc})
+    if request.method == "DELETE":
+        core_db.sky_coupons.delete_one({"coaching_slug": slug, "code": (request.args.get("code") or "").strip().upper()})
+        return jsonify({"ok": True})
+    return jsonify({"ok": True, "coupons": [_clean(d) for d in core_db.sky_coupons.find({"coaching_slug": slug}).sort("created_ts", DESCENDING)]})
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/revenue", methods=["GET", "POST"])
+def admin_sky_revenue(slug):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, _ = _get_dbs()
+    if request.method == "POST":
+        amt = float((request.get_json(silent=True) or {}).get("deduct_amount") or 0)
+        if amt <= 0:
+            return jsonify({"ok": False, "message": "Valid deduct amount required"}), 400
+        core_db.sky_revenue_cfg.update_one({"coaching_slug": slug}, {"$inc": {"manual_deduction": amt}, "$set": {"updated_at": _now_str()}}, upsert=True)
+        return jsonify({"ok": True})
+    utr_rev = sum(float(d.get("amount") or 0) for d in core_db.sky_pending_payments.find({"coaching_slug": slug, "status": "Used"}))
+    code_rev = sum(float(d.get("finalPricePaid") or 0) for d in core_db.sky_activation_codes.find({"coaching_slug": slug, "status": "Used"}))
+    unused_codes = core_db.sky_activation_codes.count_documents({"coaching_slug": slug, "status": "Unused"})
+    pending_utrs = core_db.sky_pending_payments.count_documents({"coaching_slug": slug, "status": "Pending"})
+    users_count = core_db.sky_user_activity.count_documents({"coaching_slug": slug})
+    deducted = float((core_db.sky_revenue_cfg.find_one({"coaching_slug": slug}) or {}).get("manual_deduction") or 0)
+    return jsonify({"ok": True, "users_count": users_count, "unused_codes": unused_codes, "pending_utrs": pending_utrs, "total_revenue": max(0.0, round((utr_rev + code_rev) - deducted, 2)), "manual_deduction": deducted})
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/mongo-urls", methods=["GET", "POST", "DELETE"])
+def admin_sky_mongo_urls(slug):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, _ = _get_dbs()
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        url = str(body.get("url") or "").strip()
+        if not url.startswith("mongodb"):
+            return jsonify({"ok": False, "message": "Valid mongodb+srv:// or mongodb:// URL required"}), 400
+        entry = {"id": f"mdb_{uuid.uuid4().hex[:6]}", "label": str(body.get("label") or "Course/Test Vault DB").strip(), "url": url, "added_at": _now_str()}
+        core_db.sky_mongo_urls.update_one({"_id": "mongo_pool"}, {"$push": {"urls": entry}}, upsert=True)
+        return jsonify({"ok": True, "entry": entry})
+    if request.method == "DELETE":
+        core_db.sky_mongo_urls.update_one({"_id": "mongo_pool"}, {"$pull": {"urls": {"id": (request.args.get("id") or "").strip()}}})
+        return jsonify({"ok": True})
+    return jsonify({"ok": True, "urls": (core_db.sky_mongo_urls.find_one({"_id": "mongo_pool"}) or {}).get("urls") or []})
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/users", methods=["GET", "POST"])
+def admin_sky_users(slug):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, _ = _get_dbs()
+    if request.method == "GET":
+        q_txt = (request.args.get("q") or "").strip().lower()
+        users = []
+        for u in core_db.sky_user_activity.find({"coaching_slug": slug}).sort("last_active_ts", DESCENDING).limit(200):
+            uid, name, phone = str(u.get("user_id") or ""), str(u.get("name") or "Student"), str(u.get("phone") or u.get("user_id") or "")
+            if q_txt and q_txt not in f"{uid} {name} {phone}".lower():
+                continue
+            mod = core_db.sky_user_moderation.find_one({"coaching_slug": slug, "user_id": uid}) or {}
+            w = core_db.sky_wallets.find_one({"coaching_slug": slug, "user_id": uid}) or {}
+            enr = [_clean(e) for e in core_db.sky_enrollments.find({"coaching_slug": slug, "user_id": uid, "active": {"$ne": False}})]
+            users.append({"user_id": uid, "name": name, "phone": phone, "last_active_at": u.get("last_active_at") or "", "is_banned": bool(mod.get("is_banned")), "ban_until_str": mod.get("ban_until_str") or "", "coins": int(w.get("coins") or 0), "unlocked": enr})
+        return jsonify({"ok": True, "users": users})
+
+    body = request.get_json(silent=True) or {}
+    action, uid = str(body.get("action") or "").lower(), str(body.get("user_id") or "").strip()
+    if not uid:
+        return jsonify({"ok": False, "message": "user_id required"}), 400
+    if action == "ban":
+        hrs = body.get("hours")
+        b_ts, b_str = (0, "Permanently Banned") if (str(hrs) == "perm" or not hrs) else (_now_ts() + int(hrs) * 3600, datetime.fromtimestamp(_now_ts() + int(hrs) * 3600, IST).strftime("%d-%m-%Y %I:%M %p"))
+        core_db.sky_user_moderation.update_one({"coaching_slug": slug, "user_id": uid}, {"$set": {"is_banned": True, "ban_until_ts": b_ts, "ban_until_str": b_str, "updated_at": _now_str()}}, upsert=True)
+    elif action == "unban":
+        core_db.sky_user_moderation.update_one({"coaching_slug": slug, "user_id": uid}, {"$set": {"is_banned": False, "ban_until_ts": 0, "ban_until_str": ""}}, upsert=True)
+    elif action == "unlock":
+        _grant_enrollment(core_db, slug, uid, str(body.get("item_type") or "course"), str(body.get("item_id") or ""), str(body.get("item_title") or "Batch"), int(body.get("validity_days") or 365))
+    elif action == "lock":
+        iid = str(body.get("item_id") or "")
+        core_db.sky_enrollments.update_one({"coaching_slug": slug, "user_id": uid, "item_id": iid}, {"$set": {"active": False}})
+        core_db.sky_pending_payments.update_many({"coaching_slug": slug, "user_id": uid, "item_id": iid, "status": "Used", "created_ts": {"$gte": _now_ts() - 86400}}, {"$set": {"status": "Revoked"}})
+    elif action == "adjust_coins":
+        delta = int(body.get("delta_coins") or 0)
+        _ensure_user_wallet(core_db, slug, uid)
+        core_db.sky_wallets.update_one({"coaching_slug": slug, "user_id": uid}, {"$inc": {"coins": delta}})
+        core_db.sky_coin_txns.insert_one({"txn_id": f"ctx_{uuid.uuid4().hex[:8]}", "coaching_slug": slug, "user_id": uid, "type": "credit" if delta > 0 else "debit", "amount": abs(delta), "reason": str(body.get("reason") or "Admin Adjustment"), "created_ts": _now_ts(), "created_at": _now_str()})
+    return jsonify({"ok": True})
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/access-rules", methods=["GET", "POST"])
+def admin_sky_access_rules(slug):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, _ = _get_dbs()
+    if request.method == "GET":
+        return jsonify({"ok": True, "rules": [_clean(r) for r in core_db.sky_access_rules.find({"coaching_slug": slug})]})
+    body = request.get_json(silent=True) or {}
+    item_id, item_type, item_title = str(body.get("item_id") or "").strip(), str(body.get("item_type") or "course").strip(), str(body.get("item_title") or "Batch").strip()
+    if not item_id:
+        return jsonify({"ok": False, "message": "item_id required"}), 400
+    doc = {
+        "coaching_slug": slug, "item_type": item_type, "item_id": item_id, "item_title": item_title,
+        "access_mode": str(body.get("access_mode") or "paid").lower(),
+        "demo_count": max(1, int(body.get("demo_count") or 5)),
+        "price_inr": max(0.0, float(body.get("price_inr") or 0)), "mrp_inr": max(0.0, float(body.get("mrp_inr") or 0)),
+        "validity_days": max(0, int(body.get("validity_days") or 365)),
+        "flash_sale_ends_ts": int(body.get("flash_sale_ends_ts") or 0), "flash_sale_label": str(body.get("flash_sale_label") or ""),
+        "updated_ts": _now_ts(), "updated_at": _now_str(),
+    }
+    core_db.sky_access_rules.update_one({"coaching_slug": slug, "item_type": item_type, "item_id": item_id}, {"$set": doc}, upsert=True)
+    if body.get("send_auto_notify", True):
+        tag = "FREE" if doc["access_mode"] == "free" else (f"{doc['demo_count']} DEMO FREE" if doc["access_mode"] == "demo" else f"₹{int(doc['price_inr'])}")
+        _create_auto_notification(core_db, slug, f"🔥 Live Update: {item_title} ({tag})", f"{item_title} ab portal par update ho gaya hai! Tap karke seedha open karein.", item_type, item_id, str(body.get("image_url") or ""))
+    return jsonify({"ok": True, "rule": doc})
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/combos", methods=["GET", "POST", "DELETE"])
+def admin_sky_combos(slug):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, _ = _get_dbs()
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        cid = str(body.get("combo_id") or f"cmb_{uuid.uuid4().hex[:8]}")
+        doc = {
+            "combo_id": cid, "coaching_slug": slug,
+            "title": str(body.get("title") or "Super Combo Pack"), "subtitle": str(body.get("subtitle") or "Course + Test Series"),
+            "course_ids": [x.strip() for x in str(body.get("course_ids") or "").split(",") if x.strip()] if isinstance(body.get("course_ids"), str) else (body.get("course_ids") or []),
+            "test_series_ids": [x.strip() for x in str(body.get("test_series_ids") or "").split(",") if x.strip()] if isinstance(body.get("test_series_ids"), str) else (body.get("test_series_ids") or []),
+            "price_inr": float(body.get("price_inr") or 0), "mrp_inr": float(body.get("mrp_inr") or 0),
+            "validity_days": int(body.get("validity_days") or 365), "flash_sale_ends_ts": int(body.get("flash_sale_ends_ts") or 0),
+            "active": True, "created_ts": _now_ts(), "created_at": _now_str(),
+        }
+        core_db.sky_combos.update_one({"combo_id": cid}, {"$set": doc}, upsert=True)
+        return jsonify({"ok": True, "combo": doc})
+    if request.method == "DELETE":
+        core_db.sky_combos.delete_one({"combo_id": (request.args.get("combo_id") or "").strip()})
+        return jsonify({"ok": True})
+    return jsonify({"ok": True, "combos": [_clean(c) for c in core_db.sky_combos.find({"coaching_slug": slug}).sort("created_ts", DESCENDING)]})
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/notifications", methods=["GET", "POST", "DELETE"])
+def admin_sky_notifications(slug):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, _ = _get_dbs()
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        tu, tc = body.get("target_user_ids") or [], body.get("target_course_ids") or []
+        if isinstance(tu, str):
+            tu = [x.strip() for x in tu.split(",") if x.strip()]
+        if isinstance(tc, str):
+            tc = [x.strip() for x in tc.split(",") if x.strip()]
+        doc = {
+            "notif_id": f"ntf_{uuid.uuid4().hex[:8]}", "coaching_slug": slug,
+            "title": str(body.get("title") or "Notice"), "message": str(body.get("message") or ""),
+            "image_url": str(body.get("image_url") or ""),
+            "action_type": str(body.get("action_type") or "none"), "action_id": str(body.get("action_id") or ""),
+            "action_label": str(body.get("action_label") or ("Open Now →" if body.get("action_type") not in (None, "", "none") else "")),
+            "target_type": str(body.get("target_type") or "all"), "target_user_ids": tu, "target_course_ids": tc,
+            "is_auto": False, "active": True, "created_ts": _now_ts(), "created_at": _now_str(),
+        }
+        core_db.sky_notifications.insert_one(doc)
+        return jsonify({"ok": True, "notification": _clean(doc)})
+    if request.method == "DELETE":
+        core_db.sky_notifications.delete_one({"notif_id": (request.args.get("notif_id") or "").strip()})
+        return jsonify({"ok": True})
+    return jsonify({"ok": True, "notifications": [_clean(d) for d in core_db.sky_notifications.find({"coaching_slug": {"$in": [slug, "global"]}}).sort("created_ts", DESCENDING).limit(80)]})
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/banners", methods=["GET", "POST", "DELETE"])
+def admin_sky_banners(slug):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, _ = _get_dbs()
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        bid = str(body.get("banner_id") or f"bnr_{uuid.uuid4().hex[:8]}")
+        doc = {
+            "banner_id": bid, "coaching_slug": slug, "badge": str(body.get("badge") or "NEW UPDATE"),
+            "title": str(body.get("title") or ""), "subtitle": str(body.get("subtitle") or ""),
+            "image_url": str(body.get("image_url") or ""), "action_type": str(body.get("action_type") or "url"),
+            "action_value": str(body.get("action_value") or ""), "flash_sale_ends_ts": int(body.get("flash_sale_ends_ts") or 0),
+            "enabled": bool(body.get("enabled", True)), "created_ts": _now_ts(), "created_at": _now_str(),
+        }
+        core_db.sky_banners.update_one({"banner_id": bid}, {"$set": doc}, upsert=True)
+        return jsonify({"ok": True, "banner": doc})
+    if request.method == "DELETE":
+        core_db.sky_banners.delete_one({"banner_id": (request.args.get("banner_id") or "").strip()})
+        return jsonify({"ok": True})
+    return jsonify({"ok": True, "banners": [_clean(d) for d in core_db.sky_banners.find({"coaching_slug": {"$in": [slug, "global"]}}).sort("created_ts", DESCENDING)]})
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/hub", methods=["GET", "POST", "DELETE"])
+def admin_sky_hub(slug):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, _ = _get_dbs()
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        hid, ht = str(body.get("item_id") or f"hub_{uuid.uuid4().hex[:8]}"), str(body.get("hub_type") or "vacancies")
+        doc = {
+            "item_id": hid, "coaching_slug": slug, "hub_type": ht, "title": str(body.get("title") or ""),
+            "subtitle": str(body.get("subtitle") or ""), "category": str(body.get("category") or "General"),
+            "content": str(body.get("content") or ""), "url": str(body.get("url") or ""),
+            "quiz_json": body.get("quiz_json") or [], "enabled": True, "created_ts": _now_ts(), "created_at": _now_str(),
+        }
+        core_db.sky_hub_items.update_one({"item_id": hid}, {"$set": doc}, upsert=True)
+        if body.get("send_auto_notify"):
+            _create_auto_notification(core_db, slug, f"📢 New {ht.replace('_', ' ').title()}: {doc['title']}", doc["subtitle"] or "Tap karke dekhein!", "tab", ht)
+        return jsonify({"ok": True, "item": doc})
+    if request.method == "DELETE":
+        core_db.sky_hub_items.delete_one({"item_id": (request.args.get("item_id") or "").strip()})
+        return jsonify({"ok": True})
+    q = {"coaching_slug": {"$in": [slug, "global"]}}
+    if request.args.get("hub_type"):
+        q["hub_type"] = request.args.get("hub_type").strip()
+    return jsonify({"ok": True, "items": [_clean(d) for d in core_db.sky_hub_items.find(q).sort("created_ts", DESCENDING).limit(120)]})
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/support/<ticket_id>/reply", methods=["POST"])
+def admin_sky_support_reply(ticket_id):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, _ = _get_dbs()
+    body = request.get_json(silent=True) or {}
+    reply_msg = str(body.get("reply") or "").strip()
+    if not reply_msg:
+        return jsonify({"ok": False, "message": "Reply required"}), 400
+    tkt = core_db.sky_support_tickets.find_one({"ticket_id": ticket_id})
+    core_db.sky_support_tickets.update_one({"ticket_id": ticket_id}, {"$push": {"replies": {"sender": "Admin", "message": reply_msg, "at": _now_str()}}, "$set": {"status": str(body.get("status") or "resolved"), "updated_at": _now_str()}})
+    if tkt:
+        _create_auto_notification(core_db, tkt.get("coaching_slug", "rwa"), f"💬 Support Reply ({ticket_id})", reply_msg, "tab", "support", target_type="users", target_user_ids=[tkt.get("user_id")])
+    return jsonify({"ok": True})
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/requests/<req_id>/reply", methods=["POST"])
+def admin_sky_request_reply(req_id):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, _ = _get_dbs()
+    body = request.get_json(silent=True) or {}
+    reply_msg = str(body.get("dev_reply") or "").strip()
+    req_doc = core_db.sky_course_requests.find_one({"req_id": req_id})
+    core_db.sky_course_requests.update_one({"req_id": req_id}, {"$set": {"dev_reply": reply_msg, "status": str(body.get("status") or "in_progress"), "replied_at": _now_str()}})
+    if req_doc and reply_msg:
+        _create_auto_notification(core_db, req_doc.get("coaching_slug", "rwa"), f"📩 Request Update: {req_doc.get('title', '')}", reply_msg, "tab", "requests", target_type="users", target_user_ids=[req_doc.get("user_id")])
+    return jsonify({"ok": True})
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/reviews/<review_id>/reply", methods=["POST"])
+def admin_sky_review_reply(review_id):
+    g = _admin_guard()
+    if g:
+        return g
+    core_db, _ = _get_dbs()
+    body = request.get_json(silent=True) or {}
+    upd = {k: str(body[k]).strip() for k in ("admin_reply", "status") if k in body}
+    core_db.sky_reviews.update_one({"review_id": review_id}, {"$set": upd})
+    return jsonify({"ok": True})
