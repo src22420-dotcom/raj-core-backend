@@ -1,6 +1,7 @@
 # =========================================================================
-# RAJ PROJECT — FINAL UNIFIED RWA SKY BACKEND | FILE 1/2: bp_rwa_sky.py
-# Exact Old App Cloud Token Pool + ENCv1 Auto-Decrypt + Live RWA Server
+# RAJ PROJECT — FINAL UNIFIED RWA SKY BACKEND | FILE 2/2: bp_rwa_sky.py
+# Exact Old RWA Headers & Cookies + proplayer.allswbatch22 Primary Proxy
+# + No-Store Anti-304 Cache Guard + Cloud Token Pool (ENCv1 Auto-Decrypt)
 # + Multi-MongoDB Course Vault Auto-Fetch + Test Backup Auto-Fallback
 # + Exact Index(14)/Admin.html Purchase, UTR, Dual UPI, QR, Codes & Ban
 # =========================================================================
@@ -36,7 +37,19 @@ IST = timezone(timedelta(hours=5, minutes=30))
 _DB_CACHE = {"core": None, "courses": None, "extra_clients": {}}
 
 RWA_UPSTREAM_BASE = os.environ.get("RWA_UPSTREAM_API_URL", "https://rozgarapinew.teachx.in").strip().rstrip("/")
+PROXY_ALL_RAW = os.environ.get("WORKER_RAW_PROXY_URL", "https://proplayer.allswbatch22.workers.dev/proxy?url=").strip()
 RWA_DEDICATED_WORKER = os.environ.get("WORKER_PROXY_HEALTH_URL", "https://test.src22420.workers.dev/").strip()
+
+
+# =========================================================================
+# ANTI-304 / NO-DISK-CACHE GUARD FOR ALL SKY PORTAL ROUTES
+# =========================================================================
+@bp_rwa_sky.after_request
+def _sky_no_cache_headers(resp):
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    return resp
 
 
 # =========================================================================
@@ -288,14 +301,12 @@ def _collect_cloud_tokens(core_db, vault_dbs, slug, include_expired=False):
             "is_expired": exp,
         })
 
-    # 1. Dedicated sky_cloud_tokens
     try:
         for d in core_db.sky_cloud_tokens.find({"coaching_slug": {"$in": [slug, "global"]}, "active": {"$ne": False}}).sort("ts", DESCENDING):
             _try_add(d.get("token"), d.get("userId") or d.get("user_id"), source=d.get("source", "sky_pool"))
     except Exception:
         pass
 
-    # 2. Scan all connected Vault / User DBs for `scanner_tokens` and `admin_tokens`
     for vdb in vault_dbs:
         try:
             cols = set(vdb.list_collection_names())
@@ -498,6 +509,13 @@ def _create_auto_notification(core_db, slug, title, message, action_type, action
 
 
 def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id="", extra_params=None):
+    """
+    Exact Old RWA Portal Request Chain:
+    1. Direct GET with exact Appx headers + Cookie (base_url, Authorization, User-ID).
+       - Stops cleanly on 401 (rejected token — zero proxy spam).
+    2. Primary Proxy: proplayer.allswbatch22.workers.dev/proxy?url= (forwarding exact headers & cookies).
+    3. Secondary Cookie Worker: test.src22420.workers.dev/?url=...
+    """
     api_cfg = (coaching or {}).get("api_config") or {}
     eps = (coaching or {}).get("endpoints") or {}
     ep = eps.get(ep_key) or {}
@@ -510,10 +528,21 @@ def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id
         if fp not in paths:
             paths.append(fp)
 
-    uid_str = str(user_id or "4756316").strip()
+    uid_str = str(user_id or _extract_jwt_uid(user_token) or "4756316").strip()
     ctx = {"token": user_token, "uid": uid_str, **(extra_params or {})}
+
+    base_url_enc = quote(base_url + "/", safe="")
+    cookie_str = f"base_url={base_url_enc}; Authorization={user_token}; User-ID={uid_str}"
+
     headers = {
-        "Client-Service": "Appx", "Auth-Key": "appxapi", "source": "website",
+        "Client-Service": "Appx",
+        "Auth-Key": "appxapi",
+        "source": "website",
+        "Device-Type": "",
+        "is-safari": "0",
+        "Origin": "https://rojgarwithankit.co.in",
+        "Referer": "https://rojgarwithankit.co.in/",
+        "Cookie": cookie_str,
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36",
     }
     for h in (api_cfg.get("default_headers") or []):
@@ -528,18 +557,16 @@ def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id
         headers[ak] = f"{ap}{user_token}" if (ap and not user_token.lower().startswith(ap.strip().lower())) else user_token
     headers[str(api_cfg.get("uid_header_key") or "User-ID").strip()] = uid_str
 
-    base_url_enc = quote(base_url + "/", safe="")
-    cookie_str = f"base_url={base_url_enc}; Authorization={user_token}; User-ID={uid_str}"
-
     for raw_p in paths:
         p = raw_p
         for k, v in ctx.items():
             p = p.replace("{" + str(k) + "}", str(v or ""))
         url = p if p.startswith("http") else f"{base_url}/{p.lstrip('/')}"
 
+        # 1. Direct upstream fetch with exact Appx headers + cookies
         try:
             r = requests.get(url, headers=headers, timeout=10)
-            if r.status_code in (401, 403):
+            if r.status_code == 401:
                 continue
             if r.ok:
                 j = r.json()
@@ -550,6 +577,22 @@ def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id
         except Exception:
             pass
 
+        # 2. Primary Proxy: proplayer.allswbatch22.workers.dev/proxy?url=
+        try:
+            p_url = f"{PROXY_ALL_RAW}{quote(url, safe='')}"
+            r = requests.get(p_url, headers=headers, timeout=12)
+            if r.status_code == 401:
+                continue
+            if r.ok:
+                j = r.json()
+                if isinstance(j, dict) and (j.get("data") or j.get("test_titles")):
+                    return j
+                if isinstance(j, list) and len(j) > 0:
+                    return j
+        except Exception:
+            pass
+
+        # 3. Secondary Cookie Worker Fallback: test.src22420.workers.dev
         try:
             wbase = RWA_DEDICATED_WORKER
             sep = "&" if "?" in wbase else "?"
@@ -688,6 +731,7 @@ def sky_health():
         toks = _collect_cloud_tokens(core_db, vdbs, "rwa", include_expired=False)
         return jsonify({
             "ok": True, "engine": "bp_rwa_sky", "status": "live",
+            "primary_proxy": PROXY_ALL_RAW,
             "connected_vault_dbs": [d.name for d in vdbs],
             "active_cloud_tokens": len(toks), "time": _now_str(),
         })
@@ -931,7 +975,6 @@ def sky_paid_courses(slug):
                     "enrollment": enr,
                 }
 
-        # Live RWA Paid Courses (User's own token first!)
         coaching = core_db.coachings.find_one({"slug": slug}) or {}
         live_synced = 0
         if user_token and not _is_jwt_expired(user_token):
@@ -1074,7 +1117,6 @@ def sky_paid_tests(slug):
         mode_q = (request.args.get("mode") or "all").strip().lower()
         coaching = core_db.coachings.find_one({"slug": slug}) or {}
 
-        # If user token is missing/expired, use a live token from Cloud Pool for fetching test series
         active_tok = user_token if (user_token and not _is_jwt_expired(user_token)) else ""
         active_uid = uid or _extract_jwt_uid(active_tok)
         if not active_tok:
