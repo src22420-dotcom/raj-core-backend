@@ -1,9 +1,12 @@
 # =========================================================================
-# RAJ PROJECT — FINAL UNIFIED RWA SKY BACKEND | FILE 1/2: bp_rwa_sky.py
-# Exact Old Sky Portal Flow: User Live RWA Paid Courses (Auto JWT UID)
-# + Cloud Token Pool (ENCv1 Auto-Decrypt) + proplayer.allswbatch22 Proxy
-# + Multi-MongoDB Course Vault Auto-Fetch + Test Backup Auto-Fallback
-# + No-Store Anti-304 Guard + Exact Index(14)/Admin.html Purchase Engine
+# RAJ PROJECT — FINAL UNIFIED RWA SKY BACKEND | bp_rwa_sky.py
+# Features:
+#  - Live RWA Paid Courses + Cloud Token Pool (ENCv1 Auto-Decrypt)
+#  - Auto-Merge Every Logged-in User's Server Batches + Real Banners
+#  - Multi-MongoDB Course Vault + Test Backup Auto-Fallback
+#  - Exact Dual UPI/QR, Coupons, Refer Coins, UTR & Activation Codes
+#  - Full User Profile Dossier (JWT Token, Server Batches, Edits, Ban)
+#  - Dedicated YouTube Offline Download Stream Engine (/api/v1/sky/yt-download)
 # =========================================================================
 
 import base64
@@ -11,14 +14,16 @@ import hashlib
 import json
 import os
 import random
+import re
 import string
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 import requests
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request, stream_with_context
 from pymongo import DESCENDING, MongoClient
 
 try:
@@ -512,10 +517,6 @@ def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id
     """
     Exact Old Sky Portal Upstream Fetcher:
     Returns (json_data, auth_rejected_bool).
-    1. Direct GET with exact Appx headers + Cookie (base_url, Authorization, User-ID).
-       - If HTTP 401 or JSON status == 401, stops cleanly (marks token rejected, no proxy spam!).
-    2. Primary Proxy: proplayer.allswbatch22.workers.dev/proxy?url=
-    3. Secondary Cookie Worker: test.src22420.workers.dev/?url=...
     """
     api_cfg = (coaching or {}).get("api_config") or {}
     eps = (coaching or {}).get("endpoints") or {}
@@ -580,7 +581,6 @@ def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id
             p = p.replace("{" + str(k) + "}", str(v or ""))
         url = p if p.startswith("http") else f"{base_url}/{p.lstrip('/')}"
 
-        # 1. Direct upstream fetch
         try:
             r = requests.get(url, headers=headers, timeout=9)
             if r.status_code == 401:
@@ -592,11 +592,10 @@ def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id
                     return ok_j, False
                 if auth_rejected:
                     return None, True
-                continue  # Clean 200 with empty data -> try next path without spamming proxies
+                continue
         except Exception:
             pass
 
-        # 2. Primary Proxy: proplayer.allswbatch22.workers.dev/proxy?url=
         try:
             p_url = f"{PROXY_ALL_RAW}{quote(url, safe='')}"
             r = requests.get(p_url, headers=headers, timeout=10)
@@ -612,7 +611,6 @@ def _fetch_rwa_upstream(coaching, ep_key, fallback_paths, user_token="", user_id
         except Exception:
             pass
 
-        # 3. Secondary Cookie Worker Fallback
         try:
             wbase = RWA_DEDICATED_WORKER
             sep = "&" if "?" in wbase else "?"
@@ -742,7 +740,7 @@ def _check_user_ban(core_db, slug, uid, phone=""):
 
 
 # =========================================================================
-# 0. LIVE HEALTH CHECK & CLOUD TOKEN POOL (EXACT OLD /api/get_tokens FLOW)
+# 0. LIVE HEALTH CHECK & CLOUD TOKEN POOL
 # =========================================================================
 @bp_rwa_sky.route("/api/v1/sky/health", methods=["GET"])
 def sky_health():
@@ -762,7 +760,6 @@ def sky_health():
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/cloud-tokens", methods=["GET"])
 def sky_public_cloud_tokens(slug):
-    """Exact old `/api/get_tokens` Cloud Token Pool endpoint (masked as Cloud Server)."""
     try:
         core_db, base_c = _get_dbs()
         vdbs = _get_all_vault_dbs(core_db, base_c)
@@ -777,7 +774,7 @@ def sky_public_cloud_tokens(slug):
 
 
 # =========================================================================
-# 1. BOOTSTRAP + SESSION REGISTER (AUTO-HARVESTS VALID TOKENS TO POOL!)
+# 1. BOOTSTRAP + SESSION REGISTER (AUTO-HARVESTS TOKENS & MERGES BATCHES!)
 # =========================================================================
 @bp_rwa_sky.route("/api/v1/sky/<slug>/bootstrap", methods=["GET"])
 def sky_bootstrap(slug):
@@ -893,7 +890,7 @@ def sky_session_register(slug):
             {"$set": {"coaching_slug": slug, "user_id": uid, "name": name, "phone": phone, "last_active_ts": _now_ts(), "last_active_at": _now_str()}},
             upsert=True,
         )
-                if jwt_tok:
+        if jwt_tok:
             _save_user_token_and_sync(core_db, slug, uid, phone, name, jwt_tok)
 
         wallet = _ensure_user_wallet(core_db, slug, uid, name, phone, ref_code)
@@ -913,7 +910,7 @@ def sky_session_register(slug):
 
 
 # =========================================================================
-# 2. PAID COURSES (AUTO COURSE VAULT + USER'S LIVE RWA COURSES + CLOUD POOL)
+# 2. PAID COURSES (AUTO COURSE VAULT + USER'S LIVE RWA + AUTO-MERGED USERS)
 # =========================================================================
 def _read_vault_courses_from_db(vdb, slug):
     found = []
@@ -952,7 +949,7 @@ def _read_vault_courses_from_db(vdb, slug):
                 "course_id": cid,
                 "course_name": c.get("course_name") or c.get("title") or c.get("name") or f"Batch #{cid}",
                 "category": c.get("category") or c.get("exam_name") or "Course Vault",
-                "exam_logo": str(c.get("drive_thumb_url") or c.get("exam_logo") or c.get("course_thumbnail") or c.get("thumbnail") or c.get("image") or "").replace("\\/", "/"),
+                "exam_logo": _extract_best_banner(c),
                 "price_inr": float(c.get("price_inr") or c.get("price") or 0),
                 "is_paid": bool(c.get("is_paid", True)),
                 "total_videos": int(vid_count or c.get("total_videos") or 0),
@@ -997,7 +994,6 @@ def sky_paid_courses(slug):
                     "enrollment": enr,
                 }
 
-        # Live RWA Paid Courses for the logged-in user (using exact numeric JWT UID first!)
         coaching = core_db.coachings.find_one({"slug": slug}) or {}
         live_synced = 0
         user_token_status = "missing"
@@ -1024,80 +1020,10 @@ def sky_paid_courses(slug):
                     cid = str(it.get("id") or it.get("course_id") or it.get("batch_id") or "").strip()
                     if not cid:
                         continue
+                    _upsert_merged_course(core_db, slug, it, owner_uid=uid or t_uid, source="live_server")
                     live_synced += 1
                     title = it.get("course_name") or it.get("title") or it.get("name") or f"Batch #{cid}"
-                    logo = str(it.get("course_thumbnail") or it.get("exam_logo") or it.get("image") or it.get("banner") or "").replace("\\/", "/")
-                    if cid in vault_map:
-                        vault_map[cid]["source"] = "vault_and_live"
-                        vault_map[cid]["is_enrolled"] = True
-                        vault_map[cid]["user_owned_live"] = True
-                        if not vault_map[cid]["exam_logo"] and logo:
-                            vault_map[cid]["exam_logo"] = logo
-@bp_rwa_sky.route("/api/v1/sky/<slug>/paid-courses", methods=["GET"])
-def sky_paid_courses(slug):
-    try:
-        core_db, base_course_dbs = _get_dbs()
-        vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
-        user_token = (request.headers.get("X-User-Token") or request.args.get("token") or "").strip()
-        uid = (request.args.get("user_id") or "").strip()
-
-        rules_map = {str(r["item_id"]): _clean(r) for r in core_db.sky_access_rules.find({"coaching_slug": slug, "item_type": "course"})}
-        enrolled_map = _get_user_access_map(core_db, slug, uid)
-        cloud_tokens = _collect_cloud_tokens(core_db, vault_dbs, slug, include_expired=False)
-
-        vault_map = {}
-        for vdb in vault_dbs:
-            for item in _read_vault_courses_from_db(vdb, slug):
-                cid = item["course_id"]
-                if cid in vault_map and vault_map[cid]["total_videos"] >= item["total_videos"]:
-                    continue
-                rule = rules_map.get(cid) or {}
-                mode = str(rule.get("access_mode") or "free").lower()
-                enr = enrolled_map.get(cid)
-                vault_map[cid] = {
-                    **item,
-                    "price_inr": float(rule.get("price_inr") if rule.get("price_inr") is not None else item["price_inr"]),
-                    "mrp_inr": float(rule.get("mrp_inr") or 0),
-                    "validity_days": int(rule.get("validity_days") or 365),
-                    "access_mode": mode,
-                    "demo_count": int(rule.get("demo_count") or 5),
-                    "flash_sale_ends_ts": int(rule.get("flash_sale_ends_ts") or 0),
-                    "flash_sale_label": str(rule.get("flash_sale_label") or ""),
-                    "is_enrolled": bool(enr) or mode == "free",
-                    "enrollment": enr,
-                }
-
-        # Live RWA Paid Courses for the logged-in user (using exact numeric JWT UID first!)
-        coaching = core_db.coachings.find_one({"slug": slug}) or {}
-        live_synced = 0
-        user_token_status = "missing"
-        if user_token:
-            if _is_jwt_expired(user_token):
-                user_token_status = "expired"
-            else:
-                t_uid = _extract_jwt_uid(user_token) or uid or "4756316"
-                raw, rejected = _fetch_rwa_upstream(
-                    coaching, "my_courses",
-                    ["/get/mycourseweb?userid={uid}", "/get/mycourse?userid={uid}"],
-                    user_token, t_uid,
-                )
-                user_token_status = "expired" if rejected else "valid"
-                items = []
-                if isinstance(raw, dict):
-                    d = raw.get("data")
-                    items = d if isinstance(d, list) else (d.get("courses") or d.get("my_courses") or d.get("list") or [] if isinstance(d, dict) else [])
-                elif isinstance(raw, list):
-                    items = raw
-                for it in items:
-                    if not isinstance(it, dict):
-                        continue
-                    cid = str(it.get("id") or it.get("course_id") or it.get("batch_id") or "").strip()
-                    if not cid:
-                        continue
-                    _upsert_merged_course(core_db, slug, it, owner_uid=uid or t_uid, source="live_server")  # <--- STEP B (Line 1)
-                    live_synced += 1
-                    title = it.get("course_name") or it.get("title") or it.get("name") or f"Batch #{cid}"
-                    logo = str(it.get("course_thumbnail") or it.get("exam_logo") or it.get("image") or it.get("banner") or "").replace("\\/", "/")
+                    logo = _extract_best_banner(it)
                     if cid in vault_map:
                         vault_map[cid]["source"] = "vault_and_live"
                         vault_map[cid]["is_enrolled"] = True
@@ -1118,7 +1044,7 @@ def sky_paid_courses(slug):
                             "source": "live_server", "created_ts": _now_ts(),
                         }
 
-        _merge_saved_courses_into_map(core_db, slug, vault_map, rules_map, enrolled_map)  # <--- STEP B (Line 2)
+        _merge_saved_courses_into_map(core_db, slug, vault_map, rules_map, enrolled_map)
         combos = [_clean(cb) for cb in core_db.sky_combos.find({"coaching_slug": slug, "active": {"$ne": False}}).sort("created_ts", DESCENDING)]
         courses = sorted(vault_map.values(), key=lambda x: (1 if x.get("user_owned_live") else 0, int(x.get("created_ts") or 0)), reverse=True)
         return jsonify({
@@ -1134,6 +1060,7 @@ def sky_paid_courses(slug):
         })
     except Exception as e:
         return jsonify({"ok": False, "message": str(e)}), 500
+
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/vault-course/<course_id>/tree", methods=["GET"])
 def sky_vault_course_tree(slug, course_id):
@@ -1159,7 +1086,7 @@ def sky_vault_course_tree(slug, course_id):
                             subjects.append({
                                 "subject_id": sid,
                                 "subject_name": s.get("subject_name") or s.get("name") or f"Subject {sid}",
-                                "subject_logo": str(s.get("drive_logo_url") or s.get("subject_logo") or "").replace("\\/", "/"),
+                                "subject_logo": _normalize_media_url(s.get("drive_logo_url") or s.get("subject_logo") or ""),
                             })
             for tcol in ("topics", "vault_topics"):
                 if tcol in cols:
@@ -1192,7 +1119,7 @@ def sky_vault_course_tree(slug, course_id):
                                 "seq_code": str(l.get("seq_code") or "").zfill(3) if l.get("seq_code") else str(len(lectures) + 1).zfill(3),
                                 "title": l.get("title") or l.get("Title") or f"Class #{lid}",
                                 "date_and_time": l.get("date_and_time") or l.get("created_at") or "",
-                                "thumbnail": str(l.get("drive_thumb_url") or l.get("source_thumb") or l.get("thumbnail") or "").replace("\\/", "/"),
+                                "thumbnail": _normalize_media_url(l.get("drive_thumb_url") or l.get("source_thumb") or l.get("thumbnail") or ""),
                                 "stream_type": "youtube" if yt else "hls",
                                 "stream_source": yt if yt else src,
                                 "pdf1_url": (f"https://drive.google.com/file/d/{p1}/preview" if (p1 and not p1.startswith("http")) else p1),
@@ -1254,7 +1181,7 @@ def sky_paid_tests(slug):
                     "series_id": sid, "coaching_slug": slug,
                     "title": it.get("title") or it.get("name") or f"Test Series #{sid}",
                     "category": it.get("category") or it.get("exam_name") or ("Free Weekly Test" if mode_q == "free" else "Paid Test Series"),
-                    "banner": str(it.get("banner") or it.get("logo") or it.get("image") or "").replace("\\/", "/"),
+                    "banner": _extract_best_banner(it),
                     "total_tests": int(it.get("paidtest") or it.get("total_tests") or it.get("test_count") or 0),
                     "price_inr": 0.0 if mode_q == "free" else float(it.get("offer_price") or it.get("price") or 0),
                     "source": "live_server",
@@ -1273,6 +1200,7 @@ def sky_paid_tests(slug):
                 sid = str(bdoc.get("series_id") or "")
                 if sid and sid not in series_map:
                     clean = _clean(bdoc)
+                    clean["banner"] = _normalize_media_url(clean.get("banner") or "")
                     clean["source"] = "mongodb_backup"
                     clean["restored_from_backup"] = True
                     series_map[sid] = clean
@@ -1292,7 +1220,7 @@ def sky_paid_tests(slug):
                                 "series_id": sid, "coaching_slug": slug,
                                 "title": sd.get("title") or sd.get("name") or sd.get("examName") or f"Series #{sid}",
                                 "category": sd.get("category") or "MongoDB Vault Backup",
-                                "banner": str(sd.get("logo") or sd.get("banner") or "").replace("\\/", "/"),
+                                "banner": _extract_best_banner(sd),
                                 "total_tests": int(sd.get("saved_tests_count") or sd.get("paidtest") or sd.get("total_tests") or 0),
                                 "price_inr": float(sd.get("offer_price") or sd.get("price") or sd.get("basePrice") or 0),
                                 "source": "mongodb_backup", "restored_from_backup": True,
@@ -1371,7 +1299,7 @@ def sky_vault_test_folders(slug, series_id):
                     folders.append({
                         "series_id": str(series_id), "subject_id": sub_id,
                         "subject_name": f.get("subject_name") or f.get("name") or f"Folder #{sub_id}",
-                        "subject_logo": str(f.get("subject_logo") or "").replace("\\/", "/"),
+                        "subject_logo": _normalize_media_url(f.get("subject_logo") or ""),
                         "source": "live_server",
                     })
 
@@ -1472,8 +1400,7 @@ def sky_vault_test_data(slug, test_id):
 
 
 # =========================================================================
-# 4. EXACT INDEX(14) + ADMIN.HTML PURCHASE ENGINE (DUAL UPI, QR, COUPON,
-#    REFER COINS, 12-DIGIT UTR, ACTIVATION CODES & REVENUE!)
+# 4. PURCHASE ENGINE (DUAL UPI, QR, COUPON, REFER COINS, UTR & CODES)
 # =========================================================================
 @bp_rwa_sky.route("/api/v1/sky/<slug>/upi-next", methods=["POST"])
 def sky_upi_next(slug):
@@ -1631,8 +1558,7 @@ def sky_redeem_activation_code(slug):
 
 
 # =========================================================================
-# 5. WALLET, 3-STATE VIDEO STATUS, PROGRESS, SUPPORT, REQUESTS, REVIEWS,
-#    BOOKMARKS/MISTAKES, BANNERS, NOTIFICATIONS, HUB & PROFILE
+# 5. WALLET, LECTURE STATUS, PROGRESS, SUPPORT, REQUESTS, REVIEWS & HUB
 # =========================================================================
 @bp_rwa_sky.route("/api/v1/sky/<slug>/wallet", methods=["GET"])
 def sky_wallet(slug):
@@ -1942,7 +1868,7 @@ def sky_auto_banners(slug):
         for b in core_db.sky_banners.find({"coaching_slug": {"$in": [slug, "global"]}, "enabled": {"$ne": False}}):
             items.append({
                 "banner_id": b.get("banner_id"), "kind": "admin_banner", "badge": b.get("badge") or "FEATURED",
-                "title": b.get("title") or "", "subtitle": b.get("subtitle") or "", "image_url": b.get("image_url") or "",
+                "title": b.get("title") or "", "subtitle": b.get("subtitle") or "", "image_url": _normalize_media_url(b.get("image_url") or ""),
                 "action_type": b.get("action_type") or "url", "action_value": b.get("action_value") or "",
                 "flash_sale_ends_ts": int(b.get("flash_sale_ends_ts") or 0), "created_ts": int(b.get("created_ts") or 0),
             })
@@ -1965,7 +1891,7 @@ def sky_auto_banners(slug):
                             items.append({
                                 "banner_id": f"series_{sid}", "kind": "new_test_series", "badge": "TEST SERIES",
                                 "title": sd.get("title") or f"Test Series #{sid}", "subtitle": "Official Mock Series • Tap to Open",
-                                "image_url": str(sd.get("logo") or "").replace("\\/", "/"),
+                                "image_url": _extract_best_banner(sd),
                                 "action_type": "test_series", "action_value": sid, "flash_sale_ends_ts": 0, "created_ts": int(sd.get("ts") or 0),
                             })
             except Exception:
@@ -2090,7 +2016,7 @@ def sky_profile(slug):
 
 
 # =========================================================================
-# 6. UNIFIED ADMIN APIs (EXACT ADMIN.HTML + A-TO-Z RWA SKY CONTROL!)
+# 6. UNIFIED ADMIN APIs
 # =========================================================================
 @bp_rwa_sky.route("/api/v1/admin/sky/<slug>/cloud-tokens", methods=["GET", "POST", "DELETE"])
 def admin_sky_cloud_tokens(slug):
@@ -2104,7 +2030,7 @@ def admin_sky_cloud_tokens(slug):
         uid = str(body.get("user_id") or _extract_jwt_uid(tok) or "").strip()
         if not tok:
             return jsonify({"ok": False, "message": "token required"}), 400
-        _auto_save_cloud_token(core_db, slug, uid, tok, str(body.get("label") or "Admin Pool"))
+        _save_user_token_and_sync(core_db, slug, uid, uid, str(body.get("label") or "Admin Pool"), tok)
         return jsonify({"ok": True})
     if request.method == "DELETE":
         tok = (request.args.get("token") or "").strip()
@@ -2471,18 +2397,17 @@ def admin_sky_review_reply(review_id):
     upd = {k: str(body[k]).strip() for k in ("admin_reply", "status") if k in body}
     core_db.sky_reviews.update_one({"review_id": review_id}, {"$set": upd})
     return jsonify({"ok": True})
-# =========================================================================
+
+
 # =========================================================================
 # 7. AUTO-MERGE USER COURSES + REAL BANNERS + USER TOKEN & SERVER BATCHES
 # =========================================================================
 def _is_generic_item_title(t):
-    import re
     s = str(t or "").strip()
     return (not s) or bool(re.fullmatch(r"(?:item|batch|course|series)\s*#?\s*\d+", s, re.I))
 
 
 def _normalize_media_url(raw_url):
-    import re
     s = str(raw_url or "").replace("\\/", "/").strip()
     if not s:
         return ""
@@ -2543,12 +2468,10 @@ def _upsert_merged_course(core_db, slug, raw_item, owner_uid="", source="live_se
     title = str(raw_item.get("course_name") or raw_item.get("title") or raw_item.get("name") or "").strip()
     banner = _extract_best_banner(raw_item)
     cat = str(raw_item.get("exam_name") or raw_item.get("category") or "RWA Live Batch").strip()
-    price = 0.0
     try:
         price = float(raw_item.get("price_inr") or raw_item.get("price") or 0)
     except Exception:
         price = 0.0
-    tot_v = 0
     try:
         tot_v = int(raw_item.get("total_videos") or raw_item.get("video_count") or 0)
     except Exception:
@@ -2577,7 +2500,6 @@ def _upsert_merged_course(core_db, slug, raw_item, owner_uid="", source="live_se
         upd["$addToSet"] = {"owner_uids": str(owner_uid).strip()}
     core_db.sky_merged_courses.update_one({"coaching_slug": slug, "course_id": cid}, upd, upsert=True)
 
-    # Auto-fix generic "Item #571" rule titles whenever real batch title arrives
     if not _is_generic_item_title(final_title):
         rule = core_db.sky_access_rules.find_one({"coaching_slug": slug, "item_type": "course", "item_id": cid})
         if rule and _is_generic_item_title(rule.get("item_title")):
@@ -2586,11 +2508,9 @@ def _upsert_merged_course(core_db, slug, raw_item, owner_uid="", source="live_se
 
 
 def _merge_saved_courses_into_map(core_db, slug, vault_map, rules_map, enrolled_map):
-    # Normalize existing vault banners
     for cid, c in vault_map.items():
         c["exam_logo"] = _normalize_media_url(c.get("exam_logo") or "")
 
-    # Merge all auto-discovered courses from every logged-in user
     for mc in core_db.sky_merged_courses.find({"coaching_slug": slug}):
         cid = str(mc.get("course_id") or "").strip()
         if not cid:
@@ -2665,7 +2585,6 @@ def _find_user_tokens(core_db, vault_dbs, slug, uid, phone=""):
         for d in core_db.sky_cloud_tokens.find(q).sort("ts", DESCENDING).limit(10):
             _add(d.get("token"), d.get("source", "auto_user_login"), d.get("added_at", ""), d.get("userId", ""))
 
-    # Fallback scan in cloud token pools matching decoded JWT UID
     str_keys = {str(x) for x in keys}
     for vdb in vault_dbs:
         try:
@@ -2724,8 +2643,6 @@ def _sync_one_token_courses(core_db, slug, uid, token, coaching=None):
 
 
 def _bg_sync_user_courses(slug, uid, jwt_tok):
-    import threading
-
     def _run():
         try:
             core_db, _ = _get_dbs()
@@ -2768,7 +2685,6 @@ def _save_user_token_and_sync(core_db, slug, uid, phone, name, jwt_tok):
 
 @bp_rwa_sky.route("/api/v1/admin/sky/<slug>/sync-merged-courses", methods=["POST"])
 def admin_sky_sync_all_merged_courses(slug):
-    """Pulls live RWA batches from ALL saved user tokens and merges them with real banners & titles."""
     g = _admin_guard()
     if g:
         return g
@@ -2778,7 +2694,7 @@ def admin_sky_sync_all_merged_courses(slug):
         coaching = core_db.coachings.find_one({"slug": slug}) or {}
         all_tokens = _collect_cloud_tokens(core_db, vdbs, slug, include_expired=False)
 
-        tokens_checked, courses_merged = 0, 0
+        tokens_checked = 0
         seen_cids = set()
         for t in all_tokens:
             tokens_checked += 1
@@ -2786,7 +2702,6 @@ def admin_sky_sync_all_merged_courses(slug):
             synced, _ = _sync_one_token_courses(core_db, slug, uid, t.get("token"), coaching)
             for sc in synced:
                 seen_cids.add(sc["course_id"])
-                courses_merged += 1
 
         total_merged = core_db.sky_merged_courses.count_documents({"coaching_slug": slug})
         return jsonify({
@@ -2809,7 +2724,6 @@ def admin_sky_users_overview(slug):
         vdbs = _get_all_vault_dbs(core_db, base_c)
         q_txt = (request.args.get("q") or "").strip().lower()
 
-        # Pre-count server courses per owner_uid
         srv_count_map = {}
         for mc in core_db.sky_merged_courses.find({"coaching_slug": slug}, {"owner_uids": 1}):
             for ouid in (mc.get("owner_uids") or []):
@@ -2871,7 +2785,6 @@ def admin_sky_user_full_detail(slug, user_id):
         user_tokens = _find_user_tokens(core_db, vdbs, slug, uid, phone)
         primary_tok = user_tokens[0] if user_tokens else None
 
-        # Check cached server courses; if empty or refresh_live=1 and token active -> fetch live from RWA server!
         owner_match = list({x for x in (uid, phone, primary_tok["jwt_uid"] if primary_tok else "") if x})
         cached_srv = list(core_db.sky_merged_courses.find({"coaching_slug": slug, "owner_uids": {"$in": owner_match}}))
         live_refreshed = False
@@ -3019,3 +2932,71 @@ def admin_sky_delete_access_rule(slug):
         return jsonify({"ok": True})
     except Exception as e:
         return jsonify({"ok": False, "message": str(e)}), 500
+
+
+# =========================================================================
+# 8. DEDICATED YOUTUBE OFFLINE DOWNLOAD ENGINE (720p / 480p MP4 STREAM)
+# =========================================================================
+@bp_rwa_sky.route("/api/v1/sky/yt-download", methods=["GET"])
+def sky_yt_offline_download():
+    vid = (request.args.get("v") or "").strip()
+    q = (request.args.get("q") or "720").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+        return jsonify({"ok": False, "message": "Invalid YouTube video ID"}), 400
+
+    try:
+        import yt_dlp
+    except Exception:
+        return jsonify({"ok": False, "message": "yt-dlp not installed in backend requirements.txt"}), 503
+
+    max_h = 480 if q == "480" else 720
+    yt_url = f"https://www.youtube.com/watch?v={vid}"
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "format": f"best[ext=mp4][height<={max_h}][acodec!=none][vcodec!=none]/best[height<={max_h}][acodec!=none][vcodec!=none]/best[ext=mp4]/best",
+        "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(yt_url, download=False)
+        direct_url = info.get("url")
+        if not direct_url and isinstance(info.get("formats"), list):
+            cands = [
+                f for f in info["formats"]
+                if f.get("url") and f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none")
+            ]
+            cands.sort(key=lambda x: abs((x.get("height") or 0) - max_h))
+            if cands:
+                direct_url = cands[0]["url"]
+
+        if not direct_url:
+            return jsonify({"ok": False, "message": "No direct progressive stream found"}), 404
+
+        req_hdrs = info.get("http_headers") or {"User-Agent": "Mozilla/5.0"}
+        upstream = requests.get(direct_url, headers=req_hdrs, stream=True, timeout=25)
+        if not upstream.ok:
+            return jsonify({"ok": False, "message": f"Upstream HTTP {upstream.status_code}"}), 502
+
+        resp_headers = {
+            "Content-Type": upstream.headers.get("Content-Type", "video/mp4"),
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "Content-Length, Content-Type",
+            "Cache-Control": "no-store",
+        }
+        if upstream.headers.get("Content-Length"):
+            resp_headers["Content-Length"] = upstream.headers["Content-Length"]
+
+        def _gen():
+            try:
+                for chunk in upstream.iter_content(chunk_size=131072):
+                    if chunk:
+                        yield chunk
+            finally:
+                upstream.close()
+
+        return Response(stream_with_context(_gen()), status=200, headers=resp_headers)
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 502
