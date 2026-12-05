@@ -2401,16 +2401,394 @@ def admin_sky_review_reply(review_id):
     core_db.sky_reviews.update_one({"review_id": review_id}, {"$set": upd})
     return jsonify({"ok": True})
 # =========================================================================
-# 7. FULL USER PROFILE DOSSIER, PROFILE EDIT & ACCESS RULE DELETE (ADMIN)
 # =========================================================================
+# 7. AUTO-MERGE USER COURSES + REAL BANNERS + USER TOKEN & SERVER BATCHES
+# =========================================================================
+def _is_generic_item_title(t):
+    import re
+    s = str(t or "").strip()
+    return (not s) or bool(re.fullmatch(r"(?:item|batch|course|series)\s*#?\s*\d+", s, re.I))
+
+
+def _normalize_media_url(raw_url):
+    import re
+    s = str(raw_url or "").replace("\\/", "/").strip()
+    if not s:
+        return ""
+    if re.fullmatch(r"[A-Za-z0-9_-]{25,45}", s):
+        return f"https://drive.google.com/thumbnail?id={s}&sz=w800"
+    m = (
+        re.search(r"drive\.google\.com/file/d/([^/?#]+)", s, re.I)
+        or re.search(r"drive\.google\.com/(?:open|uc|thumbnail)\?.*?id=([^&]+)", s, re.I)
+        or re.search(r"drive\.usercontent\.google\.com/download\?.*?id=([^&]+)", s, re.I)
+    )
+    if m:
+        return f"https://drive.google.com/thumbnail?id={m.group(1)}&sz=w800"
+    if s.startswith("//"):
+        return "https:" + s
+    return s
+
+
+def _extract_best_banner(doc):
+    if not isinstance(doc, dict):
+        return ""
+    for k in (
+        "drive_thumb_url", "course_thumbnail", "exam_logo", "course_image",
+        "thumbnail", "banner", "image", "image_url", "logo", "pic", "drive_thumb_id"
+    ):
+        v = doc.get(k)
+        if v:
+            norm = _normalize_media_url(v)
+            if norm:
+                return norm
+    return ""
+
+
+def _decode_jwt_exp_info(jwt_str):
+    s = str(jwt_str or "").strip()
+    if not s or "." not in s:
+        return {"expired": True, "exp_str": "Invalid", "jwt_uid": ""}
+    try:
+        parts = s.split(".")
+        b64 = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(b64).decode("utf-8"))
+        exp = payload.get("exp")
+        uid = _extract_jwt_uid(s)
+        if exp is None:
+            return {"expired": False, "exp_str": "No Expiry", "jwt_uid": uid}
+        exp_i = int(exp)
+        exp_str = datetime.fromtimestamp(exp_i, IST).strftime("%d-%m-%Y • %I:%M %p")
+        return {"expired": time.time() > (exp_i - 30), "exp_str": exp_str, "jwt_uid": uid}
+    except Exception:
+        return {"expired": True, "exp_str": "Invalid", "jwt_uid": ""}
+
+
+def _upsert_merged_course(core_db, slug, raw_item, owner_uid="", source="live_server"):
+    if not isinstance(raw_item, dict):
+        return None
+    cid = str(raw_item.get("course_id") or raw_item.get("id") or raw_item.get("batch_id") or "").strip()
+    if not cid:
+        return None
+    title = str(raw_item.get("course_name") or raw_item.get("title") or raw_item.get("name") or "").strip()
+    banner = _extract_best_banner(raw_item)
+    cat = str(raw_item.get("exam_name") or raw_item.get("category") or "RWA Live Batch").strip()
+    price = 0.0
+    try:
+        price = float(raw_item.get("price_inr") or raw_item.get("price") or 0)
+    except Exception:
+        price = 0.0
+    tot_v = 0
+    try:
+        tot_v = int(raw_item.get("total_videos") or raw_item.get("video_count") or 0)
+    except Exception:
+        tot_v = 0
+
+    existing = core_db.sky_merged_courses.find_one({"coaching_slug": slug, "course_id": cid}) or {}
+    final_title = title if not _is_generic_item_title(title) else (existing.get("course_name") or title or f"Batch #{cid}")
+    final_banner = banner or _normalize_media_url(existing.get("exam_logo") or "")
+    final_cat = cat if (cat and cat != "RWA Live Batch") else (existing.get("category") or cat)
+
+    set_doc = {
+        "coaching_slug": slug,
+        "course_id": cid,
+        "course_name": final_title,
+        "exam_logo": final_banner,
+        "category": final_cat,
+        "price_inr": price if price > 0 else float(existing.get("price_inr") or 0),
+        "total_videos": max(tot_v, int(existing.get("total_videos") or 0)),
+        "test_series_id": str(raw_item.get("test_series_id") or existing.get("test_series_id") or ""),
+        "source": source if existing.get("source") != "vault_archiver" else "vault_and_live",
+        "updated_ts": _now_ts(),
+        "updated_at": _now_str(),
+    }
+    upd = {"$set": set_doc, "$setOnInsert": {"created_ts": _now_ts(), "created_at": _now_str()}}
+    if owner_uid:
+        upd["$addToSet"] = {"owner_uids": str(owner_uid).strip()}
+    core_db.sky_merged_courses.update_one({"coaching_slug": slug, "course_id": cid}, upd, upsert=True)
+
+    # Auto-fix generic "Item #571" rule titles whenever real batch title arrives
+    if not _is_generic_item_title(final_title):
+        rule = core_db.sky_access_rules.find_one({"coaching_slug": slug, "item_type": "course", "item_id": cid})
+        if rule and _is_generic_item_title(rule.get("item_title")):
+            core_db.sky_access_rules.update_one({"_id": rule["_id"]}, {"$set": {"item_title": final_title}})
+    return set_doc
+
+
+def _merge_saved_courses_into_map(core_db, slug, vault_map, rules_map, enrolled_map):
+    # Normalize existing vault banners
+    for cid, c in vault_map.items():
+        c["exam_logo"] = _normalize_media_url(c.get("exam_logo") or "")
+
+    # Merge all auto-discovered courses from every logged-in user
+    for mc in core_db.sky_merged_courses.find({"coaching_slug": slug}):
+        cid = str(mc.get("course_id") or "").strip()
+        if not cid:
+            continue
+        banner = _normalize_media_url(mc.get("exam_logo") or "")
+        cname = str(mc.get("course_name") or "").strip()
+        owners = mc.get("owner_uids") or []
+        if cid in vault_map:
+            if not vault_map[cid].get("exam_logo") and banner:
+                vault_map[cid]["exam_logo"] = banner
+            if _is_generic_item_title(vault_map[cid].get("course_name")) and not _is_generic_item_title(cname):
+                vault_map[cid]["course_name"] = cname
+            vault_map[cid]["owner_count"] = len(owners)
+            continue
+
+        rule = rules_map.get(cid) or {}
+        mode = str(rule.get("access_mode") or "free").lower()
+        enr = enrolled_map.get(cid)
+        vault_map[cid] = {
+            "course_id": cid,
+            "course_name": cname or f"Batch #{cid}",
+            "category": mc.get("category") or "Merged Live Batch",
+            "exam_logo": banner,
+            "price_inr": float(rule.get("price_inr") if rule.get("price_inr") is not None else float(mc.get("price_inr") or 0)),
+            "mrp_inr": float(rule.get("mrp_inr") or 0),
+            "validity_days": int(rule.get("validity_days") or 365),
+            "access_mode": mode,
+            "demo_count": int(rule.get("demo_count") or 5),
+            "flash_sale_ends_ts": int(rule.get("flash_sale_ends_ts") or 0),
+            "flash_sale_label": str(rule.get("flash_sale_label") or ""),
+            "is_enrolled": bool(enr) or mode == "free",
+            "enrollment": enr,
+            "total_videos": int(mc.get("total_videos") or 0),
+            "test_series_id": str(mc.get("test_series_id") or ""),
+            "owner_count": len(owners),
+            "source": "merged_users_live",
+            "created_ts": int(mc.get("updated_ts") or mc.get("created_ts") or 0),
+        }
+
+
+def _find_user_tokens(core_db, vault_dbs, slug, uid, phone=""):
+    keys = []
+    for k in (uid, phone):
+        ks = str(k or "").strip()
+        if ks and ks not in keys:
+            keys.append(ks)
+            if ks.isdigit():
+                keys.append(int(ks))
+    found = []
+    seen_tok = set()
+
+    def _add(raw_tok, source="sky_pool", added_at="", owner_uid=""):
+        tok = _decrypt_legacy_field(raw_tok)
+        if not tok or len(tok) < 20 or tok in seen_tok:
+            return
+        seen_tok.add(tok)
+        info = _decode_jwt_exp_info(tok)
+        found.append({
+            "token": tok,
+            "source": source,
+            "added_at": added_at or "",
+            "jwt_uid": info["jwt_uid"] or str(owner_uid or ""),
+            "expired": info["expired"],
+            "exp_str": info["exp_str"],
+        })
+
+    if keys:
+        q = {
+            "coaching_slug": {"$in": [slug, "global"]},
+            "$or": [{"userId": {"$in": keys}}, {"portal_user_id": {"$in": keys}}, {"phone": {"$in": keys}}],
+        }
+        for d in core_db.sky_cloud_tokens.find(q).sort("ts", DESCENDING).limit(10):
+            _add(d.get("token"), d.get("source", "auto_user_login"), d.get("added_at", ""), d.get("userId", ""))
+
+    # Fallback scan in cloud token pools matching decoded JWT UID
+    str_keys = {str(x) for x in keys}
+    for vdb in vault_dbs:
+        try:
+            cols = set(vdb.list_collection_names())
+        except Exception:
+            continue
+        for col in ("scanner_tokens", "admin_tokens"):
+            if col not in cols:
+                continue
+            try:
+                for d in vdb[col].find({}).limit(200):
+                    raw_t = d.get("token")
+                    duid = str(d.get("userId") or d.get("user_id") or d.get("id") or "")
+                    if duid in str_keys:
+                        _add(raw_t, col, d.get("added_at", ""), duid)
+                    elif raw_t:
+                        dec = _decrypt_legacy_field(raw_t)
+                        if dec and _extract_jwt_uid(dec) in str_keys:
+                            _add(dec, col, d.get("added_at", ""), _extract_jwt_uid(dec))
+            except Exception:
+                continue
+    return found
+
+
+def _sync_one_token_courses(core_db, slug, uid, token, coaching=None):
+    tok = _decrypt_legacy_field(token)
+    if not tok or _is_jwt_expired(tok):
+        return [], True
+    t_uid = _extract_jwt_uid(tok) or str(uid or "").strip() or "4756316"
+    c_doc = coaching if coaching is not None else (core_db.coachings.find_one({"slug": slug}) or {})
+    raw, rejected = _fetch_rwa_upstream(
+        c_doc, "my_courses",
+        ["/get/mycourseweb?userid={uid}", "/get/mycourse?userid={uid}"],
+        tok, t_uid,
+    )
+    items = []
+    if isinstance(raw, dict):
+        d = raw.get("data")
+        items = d if isinstance(d, list) else (d.get("courses") or d.get("my_courses") or d.get("list") or [] if isinstance(d, dict) else [])
+    elif isinstance(raw, list):
+        items = raw
+
+    synced = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        saved = _upsert_merged_course(core_db, slug, it, owner_uid=str(uid or t_uid), source="live_server")
+        if saved:
+            if t_uid and str(uid or "") and t_uid != str(uid):
+                core_db.sky_merged_courses.update_one(
+                    {"coaching_slug": slug, "course_id": saved["course_id"]},
+                    {"$addToSet": {"owner_uids": t_uid}},
+                )
+            synced.append(saved)
+    return synced, rejected
+
+
+def _bg_sync_user_courses(slug, uid, jwt_tok):
+    import threading
+
+    def _run():
+        try:
+            core_db, _ = _get_dbs()
+            _sync_one_token_courses(core_db, slug, uid, jwt_tok)
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _save_user_token_and_sync(core_db, slug, uid, phone, name, jwt_tok):
+    tok = str(jwt_tok or "").strip()
+    if len(tok) < 20:
+        return
+    th = _token_hash(tok)
+    jwt_uid = str(_extract_jwt_uid(tok) or uid or "").strip()
+    try:
+        core_db.sky_cloud_tokens.update_one(
+            {"token_hash": th},
+            {"$set": {
+                "token_hash": th,
+                "coaching_slug": slug,
+                "userId": jwt_uid,
+                "portal_user_id": str(uid or jwt_uid),
+                "phone": str(phone or ""),
+                "owner_name": name or "Student",
+                "label": "Cloud Server",
+                "token": tok,
+                "source": "auto_user_login",
+                "active": not _is_jwt_expired(tok),
+                "added_at": _now_str(),
+                "ts": _now_ts(),
+            }},
+            upsert=True,
+        )
+    except Exception:
+        pass
+    _bg_sync_user_courses(slug, uid, tok)
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/sync-merged-courses", methods=["POST"])
+def admin_sky_sync_all_merged_courses(slug):
+    """Pulls live RWA batches from ALL saved user tokens and merges them with real banners & titles."""
+    g = _admin_guard()
+    if g:
+        return g
+    try:
+        core_db, base_c = _get_dbs()
+        vdbs = _get_all_vault_dbs(core_db, base_c)
+        coaching = core_db.coachings.find_one({"slug": slug}) or {}
+        all_tokens = _collect_cloud_tokens(core_db, vdbs, slug, include_expired=False)
+
+        tokens_checked, courses_merged = 0, 0
+        seen_cids = set()
+        for t in all_tokens:
+            tokens_checked += 1
+            uid = str(t.get("userId") or "")
+            synced, _ = _sync_one_token_courses(core_db, slug, uid, t.get("token"), coaching)
+            for sc in synced:
+                seen_cids.add(sc["course_id"])
+                courses_merged += 1
+
+        total_merged = core_db.sky_merged_courses.count_documents({"coaching_slug": slug})
+        return jsonify({
+            "ok": True,
+            "tokens_checked": tokens_checked,
+            "unique_courses_synced": len(seen_cids),
+            "total_merged_courses": total_merged,
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/users-overview", methods=["GET"])
+def admin_sky_users_overview(slug):
+    g = _admin_guard()
+    if g:
+        return g
+    try:
+        core_db, base_c = _get_dbs()
+        vdbs = _get_all_vault_dbs(core_db, base_c)
+        q_txt = (request.args.get("q") or "").strip().lower()
+
+        # Pre-count server courses per owner_uid
+        srv_count_map = {}
+        for mc in core_db.sky_merged_courses.find({"coaching_slug": slug}, {"owner_uids": 1}):
+            for ouid in (mc.get("owner_uids") or []):
+                k = str(ouid)
+                srv_count_map[k] = srv_count_map.get(k, 0) + 1
+
+        users = []
+        for u in core_db.sky_user_activity.find({"coaching_slug": slug}).sort("last_active_ts", DESCENDING).limit(200):
+            uid = str(u.get("user_id") or "")
+            name = str(u.get("name") or "Student")
+            phone = str(u.get("phone") or uid)
+            if q_txt and q_txt not in f"{uid} {name} {phone}".lower():
+                continue
+            mod = core_db.sky_user_moderation.find_one({"coaching_slug": slug, "user_id": uid}) or {}
+            w = core_db.sky_wallets.find_one({"coaching_slug": slug, "user_id": uid}) or {}
+            enr = [_clean(e) for e in core_db.sky_enrollments.find({"coaching_slug": slug, "user_id": uid, "active": {"$ne": False}})]
+            toks = _find_user_tokens(core_db, vdbs, slug, uid, phone)
+            primary_tok = toks[0] if toks else None
+            jwt_uid = primary_tok["jwt_uid"] if primary_tok else ""
+            srv_cnt = max(srv_count_map.get(uid, 0), srv_count_map.get(jwt_uid, 0) if jwt_uid else 0)
+
+            users.append({
+                "user_id": uid,
+                "name": name,
+                "phone": phone,
+                "last_active_at": u.get("last_active_at") or "",
+                "is_banned": bool(mod.get("is_banned")),
+                "ban_until_str": mod.get("ban_until_str") or "",
+                "coins": int(w.get("coins") or 0),
+                "unlocked": enr,
+                "server_courses_count": srv_cnt,
+                "has_token": bool(primary_tok),
+                "token_active": bool(primary_tok and not primary_tok["expired"]),
+            })
+        return jsonify({"ok": True, "users": users})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
 @bp_rwa_sky.route("/api/v1/admin/sky/<slug>/user-detail/<user_id>", methods=["GET"])
 def admin_sky_user_full_detail(slug, user_id):
     g = _admin_guard()
     if g:
         return g
     try:
-        core_db, _ = _get_dbs()
+        core_db, base_c = _get_dbs()
+        vdbs = _get_all_vault_dbs(core_db, base_c)
         uid = str(user_id or "").strip()
+        refresh_live = str(request.args.get("refresh_live") or "0") == "1"
+
         act = core_db.sky_user_activity.find_one({"coaching_slug": slug, "user_id": uid}) or {}
         prof = core_db.sky_profiles.find_one({"coaching_slug": slug, "user_id": uid}) or {}
         mod = core_db.sky_user_moderation.find_one({"coaching_slug": slug, "user_id": uid}) or {}
@@ -2418,13 +2796,35 @@ def admin_sky_user_full_detail(slug, user_id):
         sess = core_db.sky_user_sessions.find_one({"coaching_slug": slug, "user_id": uid}) or {}
         prog = core_db.sky_user_progress.find_one({"coaching_slug": slug, "user_id": uid}) or {}
 
+        phone = str(prof.get("phone") or act.get("phone") or wallet.get("phone") or uid)
+        user_tokens = _find_user_tokens(core_db, vdbs, slug, uid, phone)
+        primary_tok = user_tokens[0] if user_tokens else None
+
+        # Check cached server courses; if empty or refresh_live=1 and token active -> fetch live from RWA server!
+        owner_match = list({x for x in (uid, phone, primary_tok["jwt_uid"] if primary_tok else "") if x})
+        cached_srv = list(core_db.sky_merged_courses.find({"coaching_slug": slug, "owner_uids": {"$in": owner_match}}))
+        live_refreshed = False
+        if primary_tok and not primary_tok["expired"] and (refresh_live or not cached_srv):
+            synced, _ = _sync_one_token_courses(core_db, slug, uid, primary_tok["token"])
+            if synced:
+                live_refreshed = True
+                cached_srv = list(core_db.sky_merged_courses.find({"coaching_slug": slug, "owner_uids": {"$in": owner_match}}))
+
+        server_courses = [{
+            "course_id": str(c.get("course_id") or ""),
+            "course_name": c.get("course_name") or f"Batch #{c.get('course_id')}",
+            "exam_logo": _normalize_media_url(c.get("exam_logo") or ""),
+            "category": c.get("category") or "RWA Live Batch",
+            "total_videos": int(c.get("total_videos") or 0),
+            "updated_at": c.get("updated_at") or "",
+        } for c in cached_srv]
+
         now = _now_ts()
         enrollments = []
         for e in core_db.sky_enrollments.find({"coaching_slug": slug, "user_id": uid, "active": {"$ne": False}}).sort("updated_at", DESCENDING):
             ed = _clean(e)
             exp = int(ed.get("expires_ts") or 0)
             ed["days_left"] = max(0, int((exp - now) / 86400)) if exp > 0 else 9999
-            ed["is_expired"] = bool(exp > 0 and exp < now)
             enrollments.append(ed)
 
         payments = [_clean(p) for p in core_db.sky_pending_payments.find({"coaching_slug": slug, "user_id": uid}).sort("created_ts", DESCENDING).limit(40)]
@@ -2436,7 +2836,7 @@ def admin_sky_user_full_detail(slug, user_id):
         profile_merged = {
             "user_id": uid,
             "name": prof.get("name") or act.get("name") or wallet.get("user_name") or "Student",
-            "phone": prof.get("phone") or act.get("phone") or wallet.get("phone") or uid,
+            "phone": phone,
             "email": prof.get("email") or "",
             "state": prof.get("state") or "",
             "city": prof.get("city") or "",
@@ -2448,13 +2848,16 @@ def admin_sky_user_full_detail(slug, user_id):
             "joined_at": wallet.get("created_at") or "",
             "is_banned": bool(mod.get("is_banned")),
             "ban_until_str": mod.get("ban_until_str") or "",
-            "ban_reason": mod.get("reason") or "",
             "total_spent_inr": total_spent_inr,
         }
 
         return jsonify({
             "ok": True,
             "profile": profile_merged,
+            "token_info": primary_tok,
+            "all_tokens_count": len(user_tokens),
+            "server_courses": server_courses,
+            "live_refreshed": live_refreshed,
             "wallet": {
                 "coins": int(wallet.get("coins") or 0),
                 "total_earned": int(wallet.get("total_earned") or 0),
@@ -2476,6 +2879,26 @@ def admin_sky_user_full_detail(slug, user_id):
             },
             "tickets": tickets,
         })
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/user-detail/<user_id>/token", methods=["POST"])
+def admin_sky_user_save_token(slug, user_id):
+    g = _admin_guard()
+    if g:
+        return g
+    try:
+        core_db, _ = _get_dbs()
+        uid = str(user_id or "").strip()
+        body = request.get_json(silent=True) or {}
+        tok = str(body.get("token") or "").strip()
+        if len(tok) < 20:
+            return jsonify({"ok": False, "message": "Valid JWT token required"}), 400
+        act = core_db.sky_user_activity.find_one({"coaching_slug": slug, "user_id": uid}) or {}
+        _save_user_token_and_sync(core_db, slug, uid, act.get("phone") or uid, act.get("name") or "Student", tok)
+        synced, rejected = _sync_one_token_courses(core_db, slug, uid, tok)
+        return jsonify({"ok": True, "synced_batches": len(synced), "token_rejected": rejected})
     except Exception as e:
         return jsonify({"ok": False, "message": str(e)}), 500
 
