@@ -3,6 +3,7 @@
 # Features:
 #  - Live RWA Paid Courses + Cloud Token Pool (ENCv1 Auto-Decrypt)
 #  - Auto-Merge Every Logged-in User's Server Batches + Real Banners
+#  - Real-Time Admin Sync Revision (sync_rev) for Instant App Updates
 #  - Multi-MongoDB Course Vault + Test Backup Auto-Fallback
 #  - Exact Dual UPI/QR, Coupons, Refer Coins, UTR & Activation Codes
 #  - Full User Profile Dossier (JWT Token, Server Batches, Edits, Ban)
@@ -715,7 +716,7 @@ def _grant_enrollment(core_db, slug, uid, item_type, item_id, item_title, validi
         {"$set": {
             "coaching_slug": slug, "user_id": uid, "item_type": item_type, "item_id": str(item_id),
             "item_title": item_title, "active": True, "validity_days": validity_days,
-            "expires_ts": exp_ts, "expires_at": exp_str, "updated_at": _now_str(),
+            "expires_ts": exp_ts, "expires_at": exp_str, "updated_ts": now, "updated_at": _now_str(),
         }},
         upsert=True,
     )
@@ -737,6 +738,49 @@ def _check_user_ban(core_db, slug, uid, phone=""):
         "until_str": u.get("ban_until_str") or "Permanently Banned",
         "reason": u.get("reason") or "Account suspended by Admin.",
     }
+
+
+def _compute_sync_revision(core_db, slug, cfg, uid, notif_count, ban_info):
+    """Builds a lightweight revision fingerprint so the app auto-syncs immediately on any Admin update."""
+    try:
+        rules_cnt = core_db.sky_access_rules.count_documents({"coaching_slug": slug})
+        latest_rule = core_db.sky_access_rules.find_one({"coaching_slug": slug}, {"updated_ts": 1}, sort=[("updated_ts", DESCENDING)]) or {}
+
+        bnr_q = {"coaching_slug": {"$in": [slug, "global"]}, "enabled": {"$ne": False}}
+        bnr_cnt = core_db.sky_banners.count_documents(bnr_q)
+        latest_bnr = core_db.sky_banners.find_one(bnr_q, {"created_ts": 1}, sort=[("created_ts", DESCENDING)]) or {}
+
+        cmb_cnt = core_db.sky_combos.count_documents({"coaching_slug": slug, "active": {"$ne": False}})
+        latest_cmb = core_db.sky_combos.find_one({"coaching_slug": slug}, {"created_ts": 1}, sort=[("created_ts", DESCENDING)]) or {}
+
+        hub_cnt = core_db.sky_hub_items.count_documents({"coaching_slug": {"$in": [slug, "global"]}, "enabled": {"$ne": False}})
+        latest_hub = core_db.sky_hub_items.find_one({"coaching_slug": {"$in": [slug, "global"]}}, {"created_ts": 1}, sort=[("created_ts", DESCENDING)]) or {}
+
+        latest_ntf = core_db.sky_notifications.find_one({"coaching_slug": {"$in": [slug, "global"]}, "active": {"$ne": False}}, {"created_ts": 1}, sort=[("created_ts", DESCENDING)]) or {}
+
+        mc_cnt = core_db.sky_merged_courses.count_documents({"coaching_slug": slug})
+        latest_mc = core_db.sky_merged_courses.find_one({"coaching_slug": slug}, {"updated_ts": 1}, sort=[("updated_ts", DESCENDING)]) or {}
+
+        enr_cnt, enr_ts = 0, ""
+        if uid:
+            enr_q = {"coaching_slug": slug, "user_id": uid, "active": {"$ne": False}}
+            enr_cnt = core_db.sky_enrollments.count_documents(enr_q)
+            latest_enr = core_db.sky_enrollments.find_one(enr_q, {"updated_ts": 1, "updated_at": 1}, sort=[("updated_ts", DESCENDING)]) or {}
+            enr_ts = str(latest_enr.get("updated_ts") or latest_enr.get("updated_at") or "")
+
+        ban_sig = "1" if ban_info else "0"
+        return (
+            f"{cfg.get('updated_at', '')}|"
+            f"r:{rules_cnt}:{latest_rule.get('updated_ts', 0)}|"
+            f"b:{bnr_cnt}:{latest_bnr.get('created_ts', 0)}|"
+            f"c:{cmb_cnt}:{latest_cmb.get('created_ts', 0)}|"
+            f"h:{hub_cnt}:{latest_hub.get('created_ts', 0)}|"
+            f"n:{notif_count}:{latest_ntf.get('created_ts', 0)}|"
+            f"m:{mc_cnt}:{latest_mc.get('updated_ts', 0)}|"
+            f"e:{enr_cnt}:{enr_ts}|ban:{ban_sig}"
+        )
+    except Exception:
+        return f"{cfg.get('updated_at', '')}|{notif_count}"
 
 
 # =========================================================================
@@ -774,7 +818,7 @@ def sky_public_cloud_tokens(slug):
 
 
 # =========================================================================
-# 1. BOOTSTRAP + SESSION REGISTER (AUTO-HARVESTS TOKENS & MERGES BATCHES!)
+# 1. BOOTSTRAP (WITH LIVE sync_rev) + SESSION REGISTER
 # =========================================================================
 @bp_rwa_sky.route("/api/v1/sky/<slug>/bootstrap", methods=["GET"])
 def sky_bootstrap(slug):
@@ -783,7 +827,10 @@ def sky_bootstrap(slug):
         uid = (request.args.get("user_id") or "").strip()
         phone = (request.args.get("phone") or "").strip()
         device_id = (request.args.get("device_id") or "").strip()
-        cur_ver = int(request.args.get("version_code") or 910)
+        try:
+            cur_ver = int(request.args.get("version_code") or 910)
+        except Exception:
+            cur_ver = 910
 
         cfg = _get_sky_config(core_db, slug)
         maint = cfg["maintenance"]
@@ -819,6 +866,7 @@ def sky_bootstrap(slug):
 
         join_links = sorted([x for x in (cfg.get("join_links") or []) if x.get("enabled", True)], key=lambda x: int(x.get("order", 99)))
         notif_count = core_db.sky_notifications.count_documents({"coaching_slug": {"$in": [slug, "global"]}, "active": {"$ne": False}})
+        sync_rev = _compute_sync_revision(core_db, slug, cfg, uid, notif_count, ban_info)
 
         return jsonify({
             "ok": True,
@@ -848,6 +896,7 @@ def sky_bootstrap(slug):
                 "release_notes": ver.get("release_notes", ""),
             },
             "notif_count": notif_count,
+            "sync_rev": sync_rev,
         })
     except Exception as e:
         return jsonify({"ok": False, "message": str(e)}), 500
@@ -2056,7 +2105,7 @@ def admin_sky_config(slug):
             cur[k] = {**cur[k], **body[k]}
     if isinstance(body.get("join_links"), list):
         cur["join_links"] = body["join_links"]
-    cur["updated_at"] = _now_str()
+    cur["updated_at"] = f"{_now_str()} ({_now_ts()})"
     core_db.sky_master_config.update_one({"coaching_slug": slug}, {"$set": cur}, upsert=True)
     return jsonify({"ok": True, "config": cur})
 
@@ -2209,7 +2258,7 @@ def admin_sky_users(slug):
         _grant_enrollment(core_db, slug, uid, str(body.get("item_type") or "course"), str(body.get("item_id") or ""), str(body.get("item_title") or "Batch"), int(body.get("validity_days") or 365))
     elif action == "lock":
         iid = str(body.get("item_id") or "")
-        core_db.sky_enrollments.update_one({"coaching_slug": slug, "user_id": uid, "item_id": iid}, {"$set": {"active": False}})
+        core_db.sky_enrollments.update_one({"coaching_slug": slug, "user_id": uid, "item_id": iid}, {"$set": {"active": False, "updated_ts": _now_ts(), "updated_at": _now_str()}})
         core_db.sky_pending_payments.update_many({"coaching_slug": slug, "user_id": uid, "item_id": iid, "status": "Used", "created_ts": {"$gte": _now_ts() - 86400}}, {"$set": {"status": "Revoked"}})
     elif action == "adjust_coins":
         delta = int(body.get("delta_coins") or 0)
