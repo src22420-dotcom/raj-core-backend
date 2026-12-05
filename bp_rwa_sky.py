@@ -1033,6 +1033,77 @@ def sky_paid_courses(slug):
                         vault_map[cid]["user_owned_live"] = True
                         if not vault_map[cid]["exam_logo"] and logo:
                             vault_map[cid]["exam_logo"] = logo
+@bp_rwa_sky.route("/api/v1/sky/<slug>/paid-courses", methods=["GET"])
+def sky_paid_courses(slug):
+    try:
+        core_db, base_course_dbs = _get_dbs()
+        vault_dbs = _get_all_vault_dbs(core_db, base_course_dbs)
+        user_token = (request.headers.get("X-User-Token") or request.args.get("token") or "").strip()
+        uid = (request.args.get("user_id") or "").strip()
+
+        rules_map = {str(r["item_id"]): _clean(r) for r in core_db.sky_access_rules.find({"coaching_slug": slug, "item_type": "course"})}
+        enrolled_map = _get_user_access_map(core_db, slug, uid)
+        cloud_tokens = _collect_cloud_tokens(core_db, vault_dbs, slug, include_expired=False)
+
+        vault_map = {}
+        for vdb in vault_dbs:
+            for item in _read_vault_courses_from_db(vdb, slug):
+                cid = item["course_id"]
+                if cid in vault_map and vault_map[cid]["total_videos"] >= item["total_videos"]:
+                    continue
+                rule = rules_map.get(cid) or {}
+                mode = str(rule.get("access_mode") or "free").lower()
+                enr = enrolled_map.get(cid)
+                vault_map[cid] = {
+                    **item,
+                    "price_inr": float(rule.get("price_inr") if rule.get("price_inr") is not None else item["price_inr"]),
+                    "mrp_inr": float(rule.get("mrp_inr") or 0),
+                    "validity_days": int(rule.get("validity_days") or 365),
+                    "access_mode": mode,
+                    "demo_count": int(rule.get("demo_count") or 5),
+                    "flash_sale_ends_ts": int(rule.get("flash_sale_ends_ts") or 0),
+                    "flash_sale_label": str(rule.get("flash_sale_label") or ""),
+                    "is_enrolled": bool(enr) or mode == "free",
+                    "enrollment": enr,
+                }
+
+        # Live RWA Paid Courses for the logged-in user (using exact numeric JWT UID first!)
+        coaching = core_db.coachings.find_one({"slug": slug}) or {}
+        live_synced = 0
+        user_token_status = "missing"
+        if user_token:
+            if _is_jwt_expired(user_token):
+                user_token_status = "expired"
+            else:
+                t_uid = _extract_jwt_uid(user_token) or uid or "4756316"
+                raw, rejected = _fetch_rwa_upstream(
+                    coaching, "my_courses",
+                    ["/get/mycourseweb?userid={uid}", "/get/mycourse?userid={uid}"],
+                    user_token, t_uid,
+                )
+                user_token_status = "expired" if rejected else "valid"
+                items = []
+                if isinstance(raw, dict):
+                    d = raw.get("data")
+                    items = d if isinstance(d, list) else (d.get("courses") or d.get("my_courses") or d.get("list") or [] if isinstance(d, dict) else [])
+                elif isinstance(raw, list):
+                    items = raw
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    cid = str(it.get("id") or it.get("course_id") or it.get("batch_id") or "").strip()
+                    if not cid:
+                        continue
+                    _upsert_merged_course(core_db, slug, it, owner_uid=uid or t_uid, source="live_server")  # <--- STEP B (Line 1)
+                    live_synced += 1
+                    title = it.get("course_name") or it.get("title") or it.get("name") or f"Batch #{cid}"
+                    logo = str(it.get("course_thumbnail") or it.get("exam_logo") or it.get("image") or it.get("banner") or "").replace("\\/", "/")
+                    if cid in vault_map:
+                        vault_map[cid]["source"] = "vault_and_live"
+                        vault_map[cid]["is_enrolled"] = True
+                        vault_map[cid]["user_owned_live"] = True
+                        if not vault_map[cid]["exam_logo"] and logo:
+                            vault_map[cid]["exam_logo"] = logo
                     else:
                         vault_map[cid] = {
                             "course_id": cid, "course_name": title,
@@ -1047,6 +1118,7 @@ def sky_paid_courses(slug):
                             "source": "live_server", "created_ts": _now_ts(),
                         }
 
+        _merge_saved_courses_into_map(core_db, slug, vault_map, rules_map, enrolled_map)  # <--- STEP B (Line 2)
         combos = [_clean(cb) for cb in core_db.sky_combos.find({"coaching_slug": slug, "active": {"$ne": False}}).sort("created_ts", DESCENDING)]
         courses = sorted(vault_map.values(), key=lambda x: (1 if x.get("user_owned_live") else 0, int(x.get("created_ts") or 0)), reverse=True)
         return jsonify({
@@ -1062,7 +1134,6 @@ def sky_paid_courses(slug):
         })
     except Exception as e:
         return jsonify({"ok": False, "message": str(e)}), 500
-
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/vault-course/<course_id>/tree", methods=["GET"])
 def sky_vault_course_tree(slug, course_id):
