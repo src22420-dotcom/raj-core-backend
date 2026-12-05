@@ -893,8 +893,8 @@ def sky_session_register(slug):
             {"$set": {"coaching_slug": slug, "user_id": uid, "name": name, "phone": phone, "last_active_ts": _now_ts(), "last_active_at": _now_str()}},
             upsert=True,
         )
-        if jwt_tok:
-            _auto_save_cloud_token(core_db, slug, uid, jwt_tok, name)
+                if jwt_tok:
+            _save_user_token_and_sync(core_db, slug, uid, phone, name, jwt_tok)
 
         wallet = _ensure_user_wallet(core_db, slug, uid, name, phone, ref_code)
         _send_admin_tg_alert(
