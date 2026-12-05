@@ -2400,3 +2400,128 @@ def admin_sky_review_reply(review_id):
     upd = {k: str(body[k]).strip() for k in ("admin_reply", "status") if k in body}
     core_db.sky_reviews.update_one({"review_id": review_id}, {"$set": upd})
     return jsonify({"ok": True})
+# =========================================================================
+# 7. FULL USER PROFILE DOSSIER, PROFILE EDIT & ACCESS RULE DELETE (ADMIN)
+# =========================================================================
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/user-detail/<user_id>", methods=["GET"])
+def admin_sky_user_full_detail(slug, user_id):
+    g = _admin_guard()
+    if g:
+        return g
+    try:
+        core_db, _ = _get_dbs()
+        uid = str(user_id or "").strip()
+        act = core_db.sky_user_activity.find_one({"coaching_slug": slug, "user_id": uid}) or {}
+        prof = core_db.sky_profiles.find_one({"coaching_slug": slug, "user_id": uid}) or {}
+        mod = core_db.sky_user_moderation.find_one({"coaching_slug": slug, "user_id": uid}) or {}
+        wallet = core_db.sky_wallets.find_one({"coaching_slug": slug, "user_id": uid}) or {}
+        sess = core_db.sky_user_sessions.find_one({"coaching_slug": slug, "user_id": uid}) or {}
+        prog = core_db.sky_user_progress.find_one({"coaching_slug": slug, "user_id": uid}) or {}
+
+        now = _now_ts()
+        enrollments = []
+        for e in core_db.sky_enrollments.find({"coaching_slug": slug, "user_id": uid, "active": {"$ne": False}}).sort("updated_at", DESCENDING):
+            ed = _clean(e)
+            exp = int(ed.get("expires_ts") or 0)
+            ed["days_left"] = max(0, int((exp - now) / 86400)) if exp > 0 else 9999
+            ed["is_expired"] = bool(exp > 0 and exp < now)
+            enrollments.append(ed)
+
+        payments = [_clean(p) for p in core_db.sky_pending_payments.find({"coaching_slug": slug, "user_id": uid}).sort("created_ts", DESCENDING).limit(40)]
+        coin_txns = [_clean(t) for t in core_db.sky_coin_txns.find({"coaching_slug": slug, "user_id": uid}).sort("created_ts", DESCENDING).limit(40)]
+        attempts = [_clean(a) for a in core_db.cbt_attempts.find({"coaching_slug": slug, "user_id": uid}).sort("created_ts", DESCENDING).limit(25)]
+        tickets = [_clean(tk) for tk in core_db.sky_support_tickets.find({"coaching_slug": slug, "user_id": uid}).sort("created_ts", DESCENDING).limit(20)]
+
+        total_spent_inr = round(sum(float(p.get("amount") or 0) for p in payments if p.get("status") == "Used"), 2)
+        profile_merged = {
+            "user_id": uid,
+            "name": prof.get("name") or act.get("name") or wallet.get("user_name") or "Student",
+            "phone": prof.get("phone") or act.get("phone") or wallet.get("phone") or uid,
+            "email": prof.get("email") or "",
+            "state": prof.get("state") or "",
+            "city": prof.get("city") or "",
+            "category": prof.get("category") or "",
+            "gender": prof.get("gender") or "",
+            "target_exam": prof.get("target_exam") or "",
+            "avatar_url": prof.get("avatar_url") or "",
+            "last_active_at": act.get("last_active_at") or "",
+            "joined_at": wallet.get("created_at") or "",
+            "is_banned": bool(mod.get("is_banned")),
+            "ban_until_str": mod.get("ban_until_str") or "",
+            "ban_reason": mod.get("reason") or "",
+            "total_spent_inr": total_spent_inr,
+        }
+
+        return jsonify({
+            "ok": True,
+            "profile": profile_merged,
+            "wallet": {
+                "coins": int(wallet.get("coins") or 0),
+                "total_earned": int(wallet.get("total_earned") or 0),
+                "total_spent": int(wallet.get("total_spent") or 0),
+                "refer_code": wallet.get("refer_code") or "",
+                "referred_by_code": wallet.get("referred_by_code") or "",
+                "referrals_count": int(wallet.get("referrals_count") or 0),
+            },
+            "devices": sess.get("devices") or [],
+            "enrollments": enrollments,
+            "payments": payments,
+            "coin_txns": coin_txns,
+            "progress": {
+                "videos_watched": len(prog.get("all_watched_lectures") or []),
+                "total_watch_mins": round(int(prog.get("total_watch_sec") or 0) / 60, 1),
+                "tests_attempted": max(int(prog.get("tests_attempted") or 0), len(attempts)),
+                "quizzes_done": int(prog.get("quizzes_done") or 0),
+                "recent_attempts": attempts,
+            },
+            "tickets": tickets,
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/user-detail/<user_id>/profile", methods=["POST"])
+def admin_sky_user_edit_profile(slug, user_id):
+    g = _admin_guard()
+    if g:
+        return g
+    try:
+        core_db, _ = _get_dbs()
+        uid = str(user_id or "").strip()
+        body = request.get_json(silent=True) or {}
+        fields = ["name", "phone", "email", "state", "city", "category", "gender", "target_exam", "avatar_url"]
+        upd = {k: str(body[k]).strip() for k in fields if k in body}
+        upd.update({"coaching_slug": slug, "user_id": uid, "updated_at": _now_str()})
+        core_db.sky_profiles.update_one({"coaching_slug": slug, "user_id": uid}, {"$set": upd}, upsert=True)
+        if upd.get("name") or upd.get("phone"):
+            act_set = {}
+            if upd.get("name"):
+                act_set["name"] = upd["name"]
+            if upd.get("phone"):
+                act_set["phone"] = upd["phone"]
+            core_db.sky_user_activity.update_one({"coaching_slug": slug, "user_id": uid}, {"$set": act_set}, upsert=True)
+            core_db.sky_wallets.update_one({"coaching_slug": slug, "user_id": uid}, {"$set": {"user_name": upd.get("name", "Student"), "phone": upd.get("phone", uid)}})
+        return jsonify({"ok": True, "profile": upd})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@bp_rwa_sky.route("/api/v1/admin/sky/<slug>/access-rules/delete", methods=["POST"])
+def admin_sky_delete_access_rule(slug):
+    g = _admin_guard()
+    if g:
+        return g
+    try:
+        core_db, _ = _get_dbs()
+        body = request.get_json(silent=True) or {}
+        item_id = str(body.get("item_id") or "").strip()
+        item_type = str(body.get("item_type") or "").strip()
+        if not item_id:
+            return jsonify({"ok": False, "message": "item_id required"}), 400
+        q = {"coaching_slug": slug, "item_id": item_id}
+        if item_type:
+            q["item_type"] = item_type
+        core_db.sky_access_rules.delete_many(q)
+        return jsonify({"ok": True})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
