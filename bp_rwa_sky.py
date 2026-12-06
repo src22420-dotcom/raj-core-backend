@@ -861,8 +861,12 @@ def sky_bootstrap(slug):
 
         latest_c = int(ver.get("latest_version_code") or 910)
         min_c = int(ver.get("min_version_code") or 1)
-        need_force = bool(ver.get("force_update")) or (cur_ver < min_c)
-        need_soft = (not need_force) and (bool(ver.get("soft_update")) or (cur_ver < latest_c))
+        upd_url = str(ver.get("update_url") or "").strip()
+        has_url = upd_url.startswith("http")
+        is_outdated = has_url and (cur_ver < latest_c)
+
+        need_force = is_outdated and (bool(ver.get("force_update")) or (cur_ver < min_c))
+        need_soft = is_outdated and (not need_force)
 
         join_links = sorted([x for x in (cfg.get("join_links") or []) if x.get("enabled", True)], key=lambda x: int(x.get("order", 99)))
         notif_count = core_db.sky_notifications.count_documents({"coaching_slug": {"$in": [slug, "global"]}, "active": {"$ne": False}})
@@ -890,9 +894,10 @@ def sky_bootstrap(slug):
             "version": {
                 "latest_version_name": ver.get("latest_version_name", "9.1.0"),
                 "latest_version_code": latest_c,
+                "min_version_code": min_c,
                 "force_update": need_force,
                 "soft_update": need_soft,
-                "update_url": ver.get("update_url", ""),
+                "update_url": upd_url,
                 "release_notes": ver.get("release_notes", ""),
             },
             "notif_count": notif_count,
@@ -900,7 +905,6 @@ def sky_bootstrap(slug):
         })
     except Exception as e:
         return jsonify({"ok": False, "message": str(e)}), 500
-
 
 @bp_rwa_sky.route("/api/v1/sky/<slug>/session-register", methods=["POST"])
 def sky_session_register(slug):
