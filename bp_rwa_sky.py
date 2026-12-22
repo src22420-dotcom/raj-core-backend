@@ -1916,11 +1916,7 @@ def sky_lecture_status(slug):
     except Exception as e:
         return jsonify({"ok": False, "message": str(e)}), 500
 
-
 @bp_rwa_sky.route("/api/v1/sky/<slug>/progress", methods=["GET", "POST"])
-def sky_user_progress(slug):
-    try:
- @bp_rwa_sky.route("/api/v1/sky/<slug>/progress", methods=["GET", "POST"])
 def sky_user_progress(slug):
     try:
         core_db, base_course_dbs = _get_dbs()
